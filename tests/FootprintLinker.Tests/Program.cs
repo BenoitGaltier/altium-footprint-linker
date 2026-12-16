@@ -517,12 +517,17 @@ await Test("Australian release retries a saved revision without reimport and lin
             results[0].GetProperty("footprints").EnumerateArray().All(f=>f.GetProperty("error").GetString()=="footprintReleaseUnverified"),results.ToString());
         Check(fake.Creates==2 && fake.Adds==0);
         fake.ReleaseDataUnavailable = false;
+        var createdIds = results[0].GetProperty("footprints").EnumerateArray().Select(f => f.GetProperty("footprintId").GetString()).ToArray();
+        fake.AddExistingAustralianAssociation("c1", createdIds[0]!);
         plan = await ScanAustralia(client);
+        var statuses = plan.GetProperty("rows")[0].GetProperty("choices")[0].GetProperty("footprints").EnumerateArray()
+            .Select(f => f.GetProperty("status").GetString());
+        Check(statuses.SequenceEqual(new[]{"alreadyLinked","ready"}));
         var resumed = await ApplyAustralianSelection(client, plan, selection);
         Check(resumed[0].GetProperty("status").GetString()=="completed", resumed.ToString());
-        var before = results[0].GetProperty("footprints").EnumerateArray().Select(f => f.GetProperty("footprintId").GetString());
-        var after = resumed[0].GetProperty("footprints").EnumerateArray().Select(f => f.GetProperty("footprintId").GetString());
-        Check(before.SequenceEqual(after) && fake.Creates == 2 && fake.Uploads == 6 && fake.Adds == 2);
+        var resumedFootprints = resumed[0].GetProperty("footprints");
+        Check(resumedFootprints.GetArrayLength() == 1 && resumedFootprints[0].GetProperty("footprintId").GetString() == createdIds[1]);
+        Check(fake.Creates == 2 && fake.Uploads == 6 && fake.Adds == 1 && fake.Links["c1"].Count == 3);
         await app.StopAsync();
     }
 });

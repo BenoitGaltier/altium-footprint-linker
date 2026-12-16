@@ -130,7 +130,7 @@ public sealed partial class ImportSession
                 var resolved = f with { ReplaceDeletedLink = knownDeleted, ExistingFootprints = detail.Footprints.Where(fp => !deletedAustralianFootprints.Contains(fp.Id))
                     .Select(fp => fp.Name).ToArray(), Destination = current.Folder, DestinationSource = current.Source };
                 if (f.Status != "ready") return resolved;
-                if (previous is { Stage: "verified", FootprintId: { } known } && detail.Footprints.Any(fp => fp.Id == known) &&
+                if (previous?.FootprintId is { } known && detail.Footprints.Any(fp => fp.Id == known) &&
                     !knownDeleted)
                     return resolved with { Status = "alreadyLinked" };
                 return current.Folder is null ? resolved with { Status = "blocked", Reason = current.Source } : resolved;

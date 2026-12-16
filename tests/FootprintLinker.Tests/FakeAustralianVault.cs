@@ -61,6 +61,9 @@ internal sealed partial class FakeAltium
         Links[componentId].Add(FootprintData(model));
     }
 
+    public void AddExistingAustralianAssociation(string componentId, string footprintId) =>
+        Links[componentId].Add(FootprintData(models[footprintId]));
+
     private object MutateAustralianId(JsonElement input, bool revision)
     {
         var id = input.GetProperty("componentId").GetString()!;
