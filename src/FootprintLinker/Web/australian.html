@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Import Australie · Altium 365</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/australian.css">
+  <script type="module" src="/australian.mjs"></script>
+</head>
+<body class="australian">
+<header>
+  <div class="brand"><span class="brand-icon" aria-hidden="true">▦</span><strong>Import Australie<small>ALTIUM 365</small></strong></div>
+  <div class="top-actions"><span class="local">Application locale</span><button id="quit" type="button" class="quiet">Quitter</button></div>
+</header>
+<main>
+  <div class="introduction">
+    <h1>Enrichir la bibliothèque Global</h1>
+    <p>Rapprochez les descriptions des composants, puis ajoutez leur identifiant <code>AUS_ID</code> et leurs empreintes australiennes.</p>
+  </div>
+  <section class="source-grid" aria-label="Configuration du scan">
+    <form class="card" id="connection">
+      <div class="card-title"><h2>Workspace Global</h2><span class="connection-state" id="connectionState">À connecter</span></div>
+      <label for="endpoint">Adresse Altium 365</label>
+      <input id="endpoint" placeholder="workspace.365.altium.com" required autocapitalize="off" spellcheck="false">
+      <label for="token">Token API</label>
+      <input id="token" type="password" autocomplete="off" placeholder="Token du workspace Global">
+      <button id="connect" class="secondary">Connecter</button>
+    </form>
+    <form class="card" id="source">
+      <div class="card-title"><h2>Dossier Australian Database</h2></div>
+      <label for="directory">Chemin du dossier source</label>
+      <div class="directory-input">
+        <input id="directory" required spellcheck="false">
+        <button id="browse" type="button" class="quiet">Parcourir</button>
+      </div>
+      <ul class="source-files"><li>ComponentSupplierInformation.xlsx</li><li>ComponentDefinitions_withHeader.xlsx</li><li>anz_altium_resources/</li></ul>
+      <label for="fallback">Dossier Altium de secours pour les empreintes</label>
+      <select id="fallback"><option value="">Déduire le dossier du composant</option></select>
+      <button id="scan" class="primary" disabled>Scanner Global</button>
+    </form>
+  </section>
+  <p id="notice" class="notice" aria-live="polite" hidden></p>
+  <section class="progress-box" id="progressBox" hidden aria-label="Traitement en cours">
+    <div><strong id="phase" aria-live="polite"></strong><button id="cancel" type="button" class="quiet">Arrêter</button></div>
+    <progress id="progress" aria-label="Avancement"></progress>
+  </section>
+  <section id="results" class="review" hidden>
+    <div class="card-title"><div><h2>Résultats du scan</h2><p id="sourceCounts" class="hint"></p></div><button id="export" class="quiet" type="button">Exporter le rapport</button></div>
+    <dl id="metrics" class="metrics"></dl>
+    <p id="inventoryWarning" class="notice warning" role="status" hidden></p>
+    <details id="libraryWarnings" class="library-warnings" hidden><summary id="libraryWarningCount"></summary><ul id="libraryWarningList"></ul></details>
+    <div class="review-tools">
+      <input type="search" id="search" placeholder="Composant, description, Item ou empreinte" aria-label="Rechercher dans les composants">
+      <select id="filter" aria-label="Filtrer par état">
+        <option value="all">Tous les composants</option><option value="ready">Prêts à importer</option>
+        <option value="issues">Points à vérifier</option><option value="unmatched">Sans correspondance</option>
+        <option value="selected">Sélection</option>
+      </select>
+      <button id="togglePage" type="button" class="quiet">Sélectionner la page</button>
+    </div>
+    <div class="table-wrap">
+      <table><thead><tr><th scope="col">Choix</th><th scope="col">Composant Global</th><th scope="col">Item / AUS_ID</th><th scope="col">Empreintes</th><th scope="col">État</th></tr></thead><tbody id="rows"></tbody></table>
+    </div>
+    <div class="review-footer">
+      <div class="pagination"><button id="previous" type="button" class="quiet">Précédent</button><span id="paging"></span><button id="next" type="button" class="quiet">Suivant</button></div>
+      <div class="selection"><span id="selection" aria-live="polite"></span><button id="apply" type="button" class="primary" disabled>Vérifier la sélection</button></div>
+    </div>
+  </section>
+  <section id="outcome" class="card" hidden>
+    <h2>Résultat de l’import</h2><p id="outcomeSummary" aria-live="polite"></p><ul id="outcomeRows"></ul>
+  </section>
+  <details id="recoveryPanel" class="card recovery" hidden>
+    <summary>Vérifier les opérations à résultat incertain</summary>
+    <form id="recovery"><label for="journalEntry">Opération</label><select id="journalEntry"></select>
+      <label for="recoveryValue">Résultat vérifié dans Altium</label>
+      <input id="recoveryValue" placeholder="ID de l’empreinte, ou ABSENT après vérification">
+      <p class="hint">Pour un AUS_ID, laissez vide pour relire la valeur. Saisissez ABSENT si vous avez vérifié que la modification n’a pas eu lieu.</p>
+      <button type="submit" class="secondary">Enregistrer la vérification</button>
+    </form>
+  </details>
+</main>
+<dialog id="confirm">
+  <h2>Appliquer les modifications dans Global ?</h2>
+  <p id="confirmText"></p><p id="confirmChanges"></p>
+  <p>Les empreintes ajoutées sont placées après les associations existantes.</p>
+  <div><button id="dismiss" class="quiet" type="button">Revenir au tableau</button><button id="confirmApply" class="primary" type="button">Appliquer dans Global</button></div>
+</dialog>
+<dialog id="previewDialog" class="preview-dialog">
+<div class="preview-heading"><div><h2 id="previewTitle">Aperçu de l’empreinte</h2><p id="previewMeta" class="hint"></p></div><button id="previewClose" class="quiet">Fermer l’aperçu</button></div>
+<div class="preview-toolbar"><div role="tablist" aria-label="Visualisation de l’empreinte"><button id="previewMode2d" role="tab" aria-selected="true">Vue 2D</button><button id="previewMode3d" role="tab" aria-selected="false" disabled>Vue 3D</button></div><div><button id="previewReset" class="quiet">Recentrer</button><button id="previewDownload" class="quiet" disabled>Exporter la vue</button></div></div>
+<div id="previewNotice" class="notice warning" hidden></div>
+<div id="previewWorkspace" class="preview-workspace">
+<aside id="previewLayers" class="preview-layers" aria-label="Couches de l’empreinte" hidden>
+<div class="layer-heading"><h3>Couches 2D</h3><span id="previewLayerCount"></span></div>
+<div class="layer-actions"><button id="previewLayersAll" class="quiet" type="button">Toutes</button><button id="previewLayersNone" class="quiet" type="button">Aucune</button></div>
+<div id="previewLayerList"></div><p class="hint">Cochez plusieurs couches ou cliquez sur « Seule » pour en isoler une.</p>
+</aside>
+<div class="preview-view"><div id="previewStage" class="preview-stage"><div id="preview2d"><img id="previewImage" alt="Dessin vectoriel de l’empreinte sélectionnée" draggable="false"></div><div id="preview3d" hidden></div></div><p id="previewLayerEmpty" class="hint" hidden>Aucune couche affichée. Sélectionnez une couche dans la liste.</p></div>
+</div>
+<p id="previewHelp" class="hint"></p><p class="hint">Lecture et rendu locaux du .PcbLib, sans Altium. Les modèles externes manquants sont signalés.</p></dialog>
+</body></html>

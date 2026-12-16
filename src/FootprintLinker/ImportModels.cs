@@ -11,7 +11,7 @@ public sealed record ImportPlan(string Id, DateTimeOffset CreatedAt, string Endp
     PlanRow[] Rows, InventoryDiagnostics Diagnostics, string[] Warnings);
 public sealed record AnalyzeRequest(string Csv, string Directory, string MatchField = "AU_ID");
 public sealed record ApplyRequest(string PlanId, string[] RowIds);
-public sealed record JournalEntry(string Key, string Endpoint, string FolderId, string Stage, string? FootprintId, string Name, DateTimeOffset UpdatedAt);
+public sealed record JournalEntry(string Key, string Endpoint, string FolderId, string Stage, string? FootprintId, string Name, DateTimeOffset UpdatedAt, string? ComponentId = null);
 public sealed record ApplyResult(string RowId, string Status, string? FootprintId, string? Error);
 public sealed record RecoveryRequest(string Key, string FootprintId);
 public sealed record StoredState(int FormatVersion, WorkspaceConnection? Connection, string? Directory, string? FolderId,

@@ -6,6 +6,8 @@ A portable Windows application that adds **additional footprints** to Altium 365
 
 Built on the same architecture as [Component Lens](https://github.com/BenoitGaltier/altium-component-lens): a self-contained executable, a local browser interface, and workspace URLs and API tokens saved with Windows encryption.
 
+Australian spreadsheet migration is available as a dedicated portable build. See the [Australian import guide (French)](docs/AUSTRALIAN-IMPORT.fr.md).
+
 ## Getting started
 
 Download the ZIP from the [latest release](https://github.com/BenoitGaltier/altium-footprint-linker/releases/latest), extract it, and run **FootprintLinker.exe**. Windows 10/11 x64 and a modern browser are sufficient. No .NET SDK, Node.js, or Altium Designer installation is required. Keep the console window open while using the application.

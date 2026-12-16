@@ -179,7 +179,7 @@ public sealed partial class AltiumClient(HttpClient http)
     }
 
     public async Task<IReadOnlyList<Component>> Load(WorkspaceConnection workspace, Action<ScanProgress> progress, CancellationToken ct,
-        Action<InventoryDiagnostics>? inventoryReport = null)
+        Action<InventoryDiagnostics>? inventoryReport = null, bool hydrate = true)
     {
         var inventory = await ReadInventory(workspace, progress, ct, "listing");
         var diagnostics = inventory.Diagnostics;
@@ -208,6 +208,7 @@ public sealed partial class AltiumClient(HttpClient http)
         }
         inventoryReport?.Invoke(diagnostics);
         var components = inventory.Components;
+        if (!hydrate) return components;
         var endpoint = new Uri(workspace.Info.Endpoint);
 
         var hydrated = new Component[components.Length];

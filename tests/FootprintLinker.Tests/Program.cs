@@ -218,6 +218,140 @@ await Test("Preview endpoint accepts only a current plan row, performs no writes
  var invalid=await client.PostAsJsonAsync("/api/preview",new{planId="unknown",rowId=row.GetProperty("id").GetString()});Check(invalid.StatusCode==HttpStatusCode.Conflict);
  File.AppendAllText(library,"changed");var changed=await client.PostAsJsonAsync("/api/preview",new{planId=plan.GetProperty("id").GetString(),rowId=row.GetProperty("id").GetString()});Check(changed.StatusCode==HttpStatusCode.BadRequest);Check((await changed.Content.ReadAsStringAsync()).Contains("fileChanged"));await app.StopAsync();}}}finally{File.WriteAllBytes(library,saved);}
 });
+var australianDirectory = Path.Combine(root, "Australian Database");
+var australianResources = Path.Combine(australianDirectory, AustralianWorkbooks.ResourcesFolder);
+Directory.CreateDirectory(australianResources);
+AustralianFixture.Write(australianDirectory);
+await VisualFixture.Write(Path.Combine(australianResources, "multiname.PcbLib"), layers: true);
+await VisualFixture.Write(Path.Combine(australianResources, "another.PcbLib"), name: "SOIC-8", modelKind: "none");
+
+await Test("Australian XLSX joins use headers, all three footprint columns and preserve Item padding", () => Sync(() =>
+{
+    var sources = AustralianWorkbooks.Read(australianDirectory);
+    Check(sources.Suppliers.Length == 3 && sources.Suppliers[0].Item == "00042");
+    Check(sources.Definitions[0].Item == "42");
+    Check(sources.Definitions[0].Footprints.SequenceEqual(new[]{"SOT-23","SOIC-8"}));
+    var part = new Component("c1","Part","1"," Switch\tIC ",null,"",[],[],[]);
+    var catalog = PcbLibrary.Catalog(australianResources, CancellationToken.None);
+    var result = AustralianPlanner.Match(sources, [part, part with { Id = "missing", Description = "" }], catalog);
+    Check(result[0].Item == "00042" && result[0].Footprints.Length == 2 && result[0].Footprints.All(f => f.File is not null));
+    Check(result[1].Status == "unmatched");
+}));
+
+await Test("Australian match blocks ambiguous descriptions and surfaces conflicting resource files", () => Sync(() =>
+{
+    var sources = AustralianWorkbooks.Read(australianDirectory);
+    var part = new Component("c1","Part","1","switch IC",null,"",[],[],[]);
+    Check(AustralianPlanner.Match(sources, [part, part with { Id = "c2" }], new([],[]))
+        .All(r => r.Status == "ambiguousDescription"));
+    var ambiguous = sources with { Suppliers = [.. sources.Suppliers, new("999", "Switch IC")] };
+    Check(AustralianPlanner.Match(ambiguous, [part], new([],[])).Single().Status == "ambiguousDescription");
+    var file = new LibraryFile("source","source","hash",["SOT-23"]);
+    var duplicate = new LibraryFile("duplicate","duplicate","hash",["sot-23"]);
+    var distinct = new LibraryFile("other","other","different",["SOT-23"]);
+    var copies = AustralianPlanner.Match(sources, [part], new([file,duplicate],[])).Single();
+    Check(copies.Footprints[0].File is not null && copies.Footprints[1].Reason == "fileNotFound");
+    Check(AustralianPlanner.Match(sources, [part], new([file,distinct],[])).Single().Footprints[0].Reason == "ambiguousFile");
+}));
+
+async Task<JsonElement> ScanAustralia(HttpClient client)
+{
+    var job = await Post(client, "/api/australian/scan", new { directory = australianDirectory });
+    var done = await Poll(client, job.GetProperty("id").GetString()!);
+    Check(done.GetProperty("status").GetString() == "completed", done.ToString());
+    return done.GetProperty("result").Clone();
+}
+
+await Test("Australian browser workflow previews and appends two footprints for only the selected component", async () =>
+{
+    var (client, app, fake) = await Host("australian", new() { AustralianScenario = true, LoseParameterResponse = true });
+    await using (app)
+    using (client)
+    {
+        Check((await client.GetStringAsync("/australian")).Contains("Enrichir la bibliothèque Global"));
+        await Post(client, "/api/connect", new { name = "Global", endpoint = "fixture.altium.com", token = "fixture-token" });
+        var plan = await ScanAustralia(client);
+        var id = plan.GetProperty("id").GetString();
+        var rows = plan.GetProperty("rows");
+        Check(rows.GetArrayLength() == 2 && rows[0].GetProperty("item").GetString() == "00042");
+        Check(rows[1].GetProperty("footprints")[0].GetProperty("reason").GetString() == "fileNotFound");
+        var footprint = rows[0].GetProperty("footprints")[0].GetProperty("id").GetString();
+        var preview = await Post(client, "/api/australian/preview", new { planId = id, rowId = footprint });
+        Check(preview.GetProperty("renderedModels").GetInt32() == 1 && preview.GetProperty("layers").GetArrayLength() > 2);
+        Check(fake.ParameterWrites == 0 && fake.Uploads == 0 && fake.Creates == 0 && fake.Adds == 0);
+        var job = await Post(client, "/api/australian/apply", new { planId = id, componentIds = new[]{"c1"} });
+        var done = await Poll(client, job.GetProperty("id").GetString()!);
+        var applied = done.GetProperty("result").GetProperty("results")[0];
+        Check(applied.GetProperty("status").GetString() == "completed", done.ToString());
+        Check(fake.ParameterWrites == 1 && fake.Creates == 2 && fake.Adds == 2);
+        Check(fake.AustralianIds["c1"] == "00042" && !fake.AustralianIds.ContainsKey("c2") && fake.Links["c2"].Count == 1);
+        Check(JsonSerializer.SerializeToElement(fake.Links["c1"][0]).GetProperty("id").GetString() == "original");
+        var repeated = await ScanAustralia(client);
+        Check(repeated.GetProperty("rows")[0].GetProperty("status").GetString() == "noChange");
+        await app.StopAsync();
+    }
+});
+
+await Test("Australian import rejects an incomplete inventory, a conflicting AUS_ID and a forged selection", async () =>
+{
+    var fake = new FakeAltium { AustralianScenario = true, PartialInventory = true };
+    fake.AustralianIds["c1"] = "different";
+    var (client, app, _) = await Host("australian-block", fake);
+    await using (app)
+    using (client)
+    {
+        await Post(client, "/api/connect", new { name = "Global", endpoint = "fixture.altium.com", token = "fixture-token" });
+        var plan = await ScanAustralia(client);
+        Check(plan.GetProperty("rows")[0].GetProperty("status").GetString() == "parameterConflict");
+        var response = await client.PostAsJsonAsync("/api/australian/apply", new { planId = plan.GetProperty("id").GetString(), componentIds = new[]{"c2"} });
+        Check(response.StatusCode == HttpStatusCode.Conflict);
+        fake.PartialInventory = false;
+        plan = await ScanAustralia(client);
+        foreach (var target in new[]{"c1","unknown"})
+        {
+            response = await client.PostAsJsonAsync("/api/australian/apply", new { planId = plan.GetProperty("id").GetString(), componentIds = new[]{target} });
+            Check(response.StatusCode == HttpStatusCode.BadRequest);
+        }
+        Check(fake.ParameterWrites == 0 && fake.Creates == 0 && fake.Adds == 0);
+        await app.StopAsync();
+    }
+});
+
+if (Environment.GetEnvironmentVariable("AUSTRALIAN_IMPORT_CHECK_DIR") is { Length: > 0 } realDirectory)
+{
+    await Test("Read-only verification of the supplied Australian workbooks and resource library", async () =>
+    {
+        var sources = AustralianWorkbooks.Read(realDirectory);
+        var catalog = PcbLibrary.Catalog(Path.Combine(realDirectory, AustralianWorkbooks.ResourcesFolder), CancellationToken.None);
+        var descriptions = sources.Suppliers.GroupBy(r => AustralianPlanner.DescriptionKey(r.Description), AustralianPlanner.Descriptions)
+            .Select((group,i) => new Component("fixture-" + i, "Fixture", "1", group.Key, null, "", [], [], [])).ToArray();
+        var candidates = AustralianPlanner.Match(sources, descriptions, catalog);
+        var resources = candidates.SelectMany(row => row.Footprints).Where(footprint => footprint.File is not null).ToArray();
+        Check(sources.Suppliers.Length > 0 && sources.Definitions.Length > 0 && catalog.Files.Length > 0 && resources.Length > 0);
+        var previews = 0;
+        foreach (var footprint in resources.DistinctBy(f => f.InternalName).Take(12))
+        {
+            try { var rendered = await new FootprintPreview().Render(footprint, CancellationToken.None); if (rendered.Svg.Contains("<svg")) previews++; }
+            catch (AppException) { }
+        }
+        Check(previews > 0);
+        Console.WriteLine($"Australian input check: {sources.Suppliers.Length} supplier rows, {sources.Definitions.Length} definition rows, " +
+            $"{catalog.Files.Length} indexed libraries, {catalog.Warnings.Length} unreadable, {resources.Length} resolved footprint references, {previews}/12 sample previews.");
+    });
+}
+
+if (args.Contains("--australian-preview"))
+{
+    var (client, app, _) = await Host("australian-browser", new() { AustralianScenario = true });
+    await using (app)
+    using (client)
+    {
+        await Post(client, "/api/connect", new { name = "Global fixture", endpoint = "fixture.altium.com", token = "fixture-token" });
+        await ScanAustralia(client);
+        Console.WriteLine("AUSTRALIAN PREVIEW " + client.BaseAddress + "australian#session=" + AppHost.SessionKey(app));
+        await app.WaitForShutdownAsync();
+    }
+}
 var renderFixture=Path.Combine(Environment.CurrentDirectory,".artifacts","render-input.PcbLib");Directory.CreateDirectory(Path.GetDirectoryName(renderFixture)!);await VisualFixture.Write(renderFixture);
 if(args.Contains("--preview"))
 {

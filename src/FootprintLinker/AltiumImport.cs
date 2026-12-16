@@ -6,7 +6,7 @@ namespace FootprintLinker;
 
 public sealed record FootprintRef(string Id, string Name, string? FolderId = null, string? FolderPath = null);
 public sealed record ComponentDetails(string Id, string Name, string Revision, Parameter[] Parameters, Parameter[] ItemParameters, FootprintRef[] Footprints,
-    string FolderPath = "");
+    string FolderPath = "", string Description = "");
 
 public sealed partial class AltiumClient
 {
@@ -18,7 +18,7 @@ public sealed partial class AltiumClient
     public const string FullDetailsQuery = """
         query LinkerDetails($id: ID!) {
           desComponentById(id: $id) {
-            id name revisionId folder { path } details {
+            id name revisionId description folder { path } details {
               parameters { name value } itemParameters { name value }
               footprints { id name folder { folderId path } }
             }
@@ -64,7 +64,7 @@ public sealed partial class AltiumClient
                 .Select(f => new FootprintRef(Text(f, "id"), Text(f, "name"),
                     f.TryGetProperty("folder", out var folder) ? Text(folder, "folderId") : null,
                     f.TryGetProperty("folder", out var folderPath) ? Text(folderPath, "path") : null)).ToArray(),
-            node.TryGetProperty("folder", out var componentFolder) ? Text(componentFolder, "path") : "");
+            node.TryGetProperty("folder", out var componentFolder) ? Text(componentFolder, "path") : "", Text(node, "description"));
     }
     public async Task<string> Upload(WorkspaceConnection workspace, byte[] bytes, string filename, CancellationToken ct)
     {
@@ -100,6 +100,23 @@ public sealed partial class AltiumClient
         // Omitting addAtIndex appends; index 0 would replace the default footprint.
         var data = await Query(new(workspace.Info.Endpoint), workspace.Token, AddQuery, new { input = new { componentId, footprintId } }, ct, readOnly: false);
         CheckPayload(Required(data, "desAddFootprintToComponent"));
+    }
+
+    public const string UpdateAustralianIdQuery = """
+        mutation SetAustralianId($input: DesUpdateComponentItemParametersInput!) {
+          desUpdateComponentItemParameters(input: $input) { componentId errors { message } }
+        }
+        """;
+
+    public async Task SetAustralianId(WorkspaceConnection workspace, string componentId, string item, CancellationToken ct)
+    {
+        var data = await Query(new(workspace.Info.Endpoint), workspace.Token, UpdateAustralianIdQuery, new
+        {
+            input = new { componentId, replaceExisting = false, parameters = new[] { new { name = AustralianPlanner.Field, value = item } } }
+        }, ct, readOnly: false);
+        var payload = Required(data, "desUpdateComponentItemParameters");
+        CheckPayload(payload);
+        if (Text(payload, "componentId") != componentId) throw new AppException("apiFormat");
     }
     private static void CheckPayload(JsonElement payload)
     {

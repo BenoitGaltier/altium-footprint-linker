@@ -1,0 +1,56 @@
+.australian { --green: #165c50; --border: #d7e2dc; color: #172f29; }
+.australian header { height: 66px; padding-inline: max(24px, calc((100vw - 1300px)/2)); }
+.australian .brand { font-size: 19px; }
+.australian .brand strong { font-weight: 650; }
+.australian .brand small { margin-top: 4px; }
+.australian .brand-icon { width: 36px; height: 36px; border-radius: 8px; font-size: 21px; }
+.australian main { max-width: 1350px; padding: 37px 24px 40px; }
+.introduction { margin-bottom: 27px; }
+.introduction h1 { margin: 0; font-size: clamp(29px, 4vw, 42px); }
+.introduction p { margin: 9px 0 0; font-size: 15px; }
+.source-grid { display: grid; grid-template-columns: minmax(270px, .75fr) minmax(0, 1.25fr); gap: 18px; }
+.source-grid .card { position: relative; }
+.card-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.connection-state { padding: 5px 9px; color: #5a6860; background: #edf2ef; font-size: 11px; border-radius: 5px; }
+.connection-state.connected { color: #165544; background: #e1f1e8; }
+.australian label { margin-bottom: 0; }
+.australian .directory-input { margin-top: 7px; }
+.australian .source-grid form > button { width: auto; margin: 14px 0 0; }
+.source-files { list-style: none; padding: 0; margin: 11px 0 0; display: flex; gap: 6px; flex-wrap: wrap; }
+.source-files li { padding: 4px 7px; border-radius: 4px; background: #eef4f0; color: #365e50; font: 10px Consolas, monospace; overflow-wrap: anywhere; }
+.australian .progress-box { margin-top: 16px; }
+.australian .progress-box strong { align-self: center; }
+.review { margin-block: 27px; }
+.review .hint { margin: 4px 0 0; color: #596e63; }
+.metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-block: 14px; }
+.metrics div { padding: 13px 15px; border: 1px solid var(--border); background: white; border-radius: 8px; }
+.metrics dt { color: #52675c; font-size: 12px; }
+.metrics dd { margin: 3px 0 0; color: #154e42; font-size: 25px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.review-tools { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(155px, .35fr) auto; gap: 8px; margin: 12px 0; }
+.australian .review-tools input,.australian .review-tools select { margin: 0; }
+.australian table { min-width: 740px; font-size: 13px; table-layout: fixed; }
+.australian th { font-size: 12px; color: #365c4e; }
+.australian td { overflow-wrap: anywhere; }
+.australian th:first-child { width: 64px; }
+.australian th:nth-child(2) { width: 32%; }
+.australian th:nth-child(3),.australian th:nth-child(5) { width: 15%; }
+.australian td small { color: #577064; font-size: 11px; }
+.australian td .status { white-space: normal; display: inline-block; font-size: 11px; }
+.australian tr.selected { background: #eef7f1; }
+.footprint-list { list-style: none; margin: 0; padding: 0; }
+.footprint-list li + li { margin-top: 8px; }
+.footprint-list button { padding: 4px 8px; margin-right: 7px; min-height: 28px; font-size: 12px; text-align: left; }
+.footprint-state { font-size: 11px; color: #61746a; }
+.review-footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; margin-top: 10px; }
+.pagination,.selection { display: flex; align-items: center; gap: 9px; color: #3d5d50; font-size: 12px; }
+.library-warnings,.recovery { margin-block: 15px; color: #51685b; }
+.library-warnings ul,.australian #outcomeRows { max-height: 250px; overflow: auto; }
+.australian #outcomeRows li { margin-block: 8px; }
+.recovery summary,.library-warnings summary { cursor: pointer; }
+.australian button:focus-visible { outline: 2px solid #176650; outline-offset: 3px; }
+@media (max-width: 760px) {
+  .source-grid { grid-template-columns: 1fr; }
+  .metrics { grid-template-columns: 1fr 1fr; }
+  .review-tools { grid-template-columns: 1fr 1fr; }
+  .review-tools input { grid-column: span 2; }
+}
