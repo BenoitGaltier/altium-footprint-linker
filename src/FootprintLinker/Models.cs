@@ -1,7 +1,7 @@
 namespace FootprintLinker;
 
 public sealed record Category(string Id, string Name, string Path);
-public sealed record Parameter(string Name, string Value);
+public sealed record Parameter(string Name, string Value, string? Type = null, string? RealValue = null);
 public sealed record PartChoice(string Manufacturer, string Mpn);
 public sealed record Component(
     string Id, string Name, string Revision, string Description, Category? Category,

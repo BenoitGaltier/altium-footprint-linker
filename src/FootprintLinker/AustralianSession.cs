@@ -62,6 +62,8 @@ public sealed partial class ImportSession
             {
                 components = await altium.Load(connection, Progress, ct, d => diagnostics = d);
             }
+            current.Progress("checkingPriorImports", 0, 0);
+            deletedAustralianFootprints = await FindDeletedAustralianFootprints(connection, ct);
             current.Progress("scoring", 0, components.Count);
             var rows = AustralianPlanner.Match(sources, components, catalog, ct);
             var matched = Enumerable.Range(0, rows.Length).Where(i => rows[i].Choices.Length > 0).ToArray();
@@ -89,7 +91,7 @@ public sealed partial class ImportSession
             var warnings = diagnostics.Warnings.ToList();
             if (components.Any(c => c.DetailError is not null)) warnings.Add("unreadParameters");
             var result = new AustralianPlan(Guid.NewGuid().ToString("N"), connection.Info.Endpoint, directory, rows,
-                diagnostics, warnings.ToArray(), catalog.Warnings, sources.Suppliers.Length, sources.Definitions.Length);
+                diagnostics, warnings.ToArray(), catalog.Warnings, sources.Suppliers.Length, sources.Definitions.Length, deletedAustralianFootprints.Count);
             lock (sync) australianPlan = result;
             current.Complete(result);
         }
@@ -109,7 +111,7 @@ public sealed partial class ImportSession
     private AustralianRow DescribeAustralian(AustralianRow row, ComponentDetails detail, WorkspaceConnection connection, string? fallbackId)
     {
         if (!SameAustralianComponent(row, detail)) return row with { Status = "componentChanged", SuggestedItem = null };
-        var destination = Planner.Destination(detail, folders);
+        var destination = Planner.Destination(detail with { Footprints = detail.Footprints.Where(f => !deletedAustralianFootprints.Contains(f.Id)).ToArray() }, folders);
         if (destination.Folder is null && fallbackId is not null)
             destination = (folders.Single(f => f.Id == fallbackId), "chosenFolder");
 
@@ -118,33 +120,42 @@ public sealed partial class ImportSession
             var parameter = AustralianPlanner.ParameterState(detail, choice.Evidence.Item);
             var footprints = choice.Footprints.Select(f =>
             {
-                var resolved = f with { ExistingFootprints = detail.Footprints.Select(fp => fp.Name).ToArray(),
-                    Destination = destination.Folder, DestinationSource = destination.Source };
+                var current = destination;
+                var verified = f.File is null ? null : AustralianAssetRecords(connection, f).FirstOrDefault(e =>
+                    e.Stage == "verified" && e.FootprintId is not null && !deletedAustralianFootprints.Contains(e.FootprintId));
+                if (current.Folder is null && verified is not null)
+                    current = (folders.SingleOrDefault(folder => folder.Id == verified.FolderId), "existingAsset");
+                var knownDeleted = detail.Footprints.Any(fp => deletedAustralianFootprints.Contains(fp.Id) &&
+                    fp.Comment.Equals(f.InternalName, StringComparison.OrdinalIgnoreCase));
+                var resolved = f with { ReplaceDeletedLink = knownDeleted, ExistingFootprints = detail.Footprints.Where(fp => !deletedAustralianFootprints.Contains(fp.Id))
+                    .Select(fp => fp.Name).ToArray(), Destination = current.Folder, DestinationSource = current.Source };
                 if (f.Status != "ready") return resolved;
-                var key = destination.Folder is null ? null : AssetKey(connection, destination.Folder.Id, f);
-                var importedId = key is null ? null : state.Journal.GetValueOrDefault(key)?.FootprintId;
-                if (detail.Footprints.Any(fp => fp.Id == importedId || fp.Name.Equals(f.InternalName, StringComparison.OrdinalIgnoreCase)))
+                if (verified?.FootprintId is { } known && detail.Footprints.Any(fp => fp.Id == known) &&
+                    !knownDeleted)
                     return resolved with { Status = "alreadyLinked" };
-                return destination.Folder is null ? resolved with { Status = "blocked", Reason = destination.Source } : resolved;
+                return current.Folder is null ? resolved with { Status = "blocked", Reason = current.Source } : resolved;
             }).ToArray();
             var status = parameter.Action switch
             {
-                "set" => "ready",
+                "set" or "setRevision" => "ready",
                 "present" => footprints.Any(f => f.Status == "ready") ? "ready" : "noChange",
                 _ => parameter.Action
             };
-            return choice with { AusId = parameter.Value, SetAusId = parameter.Action == "set", Status = status, Footprints = footprints };
+            return choice with { AusId = parameter.Value, SetAusId = parameter.Action is "set" or "setRevision", NewRevision = parameter.Action == "setRevision", Status = status, Footprints = footprints };
         }
         var choices = row.Choices.Select(Resolve).ToArray();
         var preferred = choices.SingleOrDefault(choice => choice.Evidence.Item == row.SuggestedItem);
-        return row with { Choices = choices, Status = preferred?.Status ?? "reviewRequired" };
+        return row with { Choices = choices, Status = preferred?.Status ?? "reviewRequired",
+            CurrentAusId = AustralianPlanner.CurrentAusId(detail.Parameters, detail.ItemParameters) };
     }
 
-    private static (LibraryFolder? Folder, string Source) ResolveDestination(ComponentDetails detail, PlanRow row, LibraryFolder[] folders)
+    private (LibraryFolder? Folder, string Source) ResolveDestination(ComponentDetails detail, PlanRow row, LibraryFolder[] folders, bool australian = false)
     {
-        var current = Planner.Destination(detail, folders);
-        if (current.Folder is null && row.DestinationSource == "chosenFolder")
-            return (folders.SingleOrDefault(f => f.Id == row.Destination?.Id), "chosenFolder");
+        var footprintDetail = australian
+            ? detail with { Footprints = detail.Footprints.Where(f => !deletedAustralianFootprints.Contains(f.Id)).ToArray() } : detail;
+        var current = Planner.Destination(footprintDetail, folders);
+        if (current.Folder is null && row.DestinationSource is "chosenFolder" or "existingAsset")
+            return (folders.SingleOrDefault(f => f.Id == row.Destination?.Id), row.DestinationSource!);
         return current;
     }
 
@@ -224,23 +235,27 @@ public sealed partial class ImportSession
             var before = await altium.Details(connection, id, ct);
             if (!SameAustralianComponent(row, before)) throw new AppException("componentChanged");
             var status = AustralianPlanner.ParameterState(before, item);
-            if (status.Action is not ("set" or "present")) throw new AppException(status.Action);
-            if (status.Action == "set")
+            if (status.Action is "set" or "setRevision")
             {
-                if (!choice.SetAusId) throw new AppException("componentChanged");
-                await WriteAustralianId(connection, id, item, ct);
-                parameter = "updated";
+                if (!choice.SetAusId || choice.NewRevision != (status.Action == "setRevision")) throw new AppException("componentChanged");
+                before = await WriteAustralianId(connection, before, item, choice.NewRevision, ct);
+                parameter = choice.NewRevision ? "revisionUpdated" : "updated";
             }
-            else parameter = "present";
+            else if (status.Action == "present") parameter = "present";
+            else throw new AppException(status.Action);
 
+            // The revision-level mutation can return a different component node ID.
+            var target = before;
+            var expected = row with { Component = row.Component with { Id = target.Id, Revision = target.Revision } };
             foreach (var footprint in choice.Footprints.Where(f => f.Status == "ready"))
             {
                 string? footprintId = null;
                 try
                 {
-                    outcomes.Add(await ApplyFootprint(connection, footprint,
-                        detail => SameAustralianComponent(row, detail) && AustralianPlanner.ParameterState(detail, item).Action == "present",
-                        importedId => footprintId = importedId));
+                    var planned = footprint with { ComponentId = target.Id, Revision = target.Revision };
+                    outcomes.Add(await ApplyAustralianFootprint(connection, planned,
+                        detail => SameAustralianComponent(expected, detail) && AustralianPlanner.ParameterState(detail, item).Action == "present",
+                        importedId => footprintId = importedId, ct));
                 }
                 catch (AppException ex)
                 {
@@ -255,31 +270,55 @@ public sealed partial class ImportSession
         catch (Exception) { return new(id, "failed", item, parameter, "importFailed", outcomes.ToArray()); }
     }
 
-    private async Task WriteAustralianId(WorkspaceConnection connection, string componentId, string item, CancellationToken ct)
+    private async Task<ComponentDetails> WriteAustralianId(WorkspaceConnection connection, ComponentDetails before,
+        string item, bool revision, CancellationToken ct)
     {
-        var key = "aus:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(connection.Info.Endpoint + "\0" + componentId)));
-        if (state.Journal.GetValueOrDefault(key)?.Stage == "settingAusId") throw new AppException("parameterOutcomeUnknown");
-        Record(key, "settingAusId", null, item, "", componentId);
-        try { await altium.SetAustralianId(connection, componentId, item, ct); }
+        if (revision && before.ItemInternalId.Length == 0) throw new AppException("apiFormat");
+        var identity = before.ItemInternalId.Length > 0 ? before.ItemInternalId : before.Id;
+        string Key(string value) => "aus:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(connection.Info.Endpoint + "\0" + value)));
+        var key = Key(identity);
+        if (state.Journal.GetValueOrDefault(key)?.Stage == "settingAusId" ||
+            state.Journal.GetValueOrDefault(Key(before.Id))?.Stage == "settingAusId")
+            throw new AppException("parameterOutcomeUnknown");
+        Record(key, "settingAusId", null, item, "", before.Id);
+        string? targetId = before.Id;
+        try { targetId = await altium.SetAustralianId(connection, before, item, revision, ct); }
         catch (AppException ex) when (ex.Code == "apiMutationRejected")
         {
-            Record(key, "rejected", null, item, "", componentId);
+            Record(key, "rejected", null, item, "", before.Id);
             throw;
         }
-        catch (AppException) { /* Verify the remote value before deciding the outcome. */ }
+        catch (AppException)
+        {
+            // An item write preserves its ID. A lost revision response cannot identify the new node safely.
+            if (revision) targetId = null;
+        }
+        if (revision && (targetId is null || targetId == before.Id)) throw new AppException("parameterOutcomeUnknown");
 
         for (var attempt = 0; attempt < 4; attempt++)
         {
             if (attempt > 0) await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
-            try
-            {
-                var after = await altium.Details(connection, componentId, ct);
-                if (AustralianPlanner.ParameterState(after, item).Action != "present") continue;
-                Record(key, "complete", null, item, "", componentId);
-                return;
-            }
-            catch (AppException) { /* An unreadable response is an unverified outcome. */ }
+            ComponentDetails after;
+            try { after = await altium.Details(connection, targetId!, ct); }
+            catch (AppException) { continue; }
+            if (AustralianPlanner.ParameterState(after, item).Action != "present") continue;
+            if (before.ItemInternalId != after.ItemInternalId || before.Description != after.Description ||
+                (!revision && before.Revision != after.Revision) ||
+                !SameOtherParameters(before.Parameters, after.Parameters) || !SameOtherParameters(before.ItemParameters, after.ItemParameters) ||
+                !before.Footprints.Where(f => !deletedAustralianFootprints.Contains(f.Id)).Select(f => f.Id)
+                    .SequenceEqual(after.Footprints.Where(f => !deletedAustralianFootprints.Contains(f.Id)).Select(f => f.Id), StringComparer.Ordinal))
+                throw new AppException("parameterOutcomeUnknown");
+            Record(key, "complete", null, item, "", targetId);
+            return after;
         }
         throw new AppException("parameterOutcomeUnknown");
+    }
+
+    private static bool SameOtherParameters(Parameter[] before, Parameter[] after)
+    {
+        static IEnumerable<Parameter> Other(Parameter[] parameters) => parameters.Where(p => !AustralianPlanner.IsAusId(p))
+            .OrderBy(p => p.Name, StringComparer.Ordinal).ThenBy(p => p.Value, StringComparer.Ordinal)
+            .ThenBy(p => p.Type, StringComparer.Ordinal).ThenBy(p => p.RealValue, StringComparer.Ordinal);
+        return Other(before).SequenceEqual(Other(after));
     }
 }

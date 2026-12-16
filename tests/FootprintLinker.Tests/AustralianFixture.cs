@@ -8,7 +8,7 @@ internal static class AustralianFixture
     internal static readonly XNamespace Main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     private static readonly XNamespace Rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
-    internal static void Write(string directory, bool ambiguous = false)
+    internal static void Write(string directory, bool ambiguous = false, bool shared = false)
     {
         WriteSheet(Path.Combine(directory, AustralianWorkbooks.SupplierFile),
         [
@@ -22,7 +22,7 @@ internal static class AustralianFixture
         [
             [Inline("Item_ID"), Inline("Footprint 1"), Inline("Footprint 2"), Inline("Footprint 3"), Inline("Footprint 4")],
             [Number("42"), Inline("SOT-23"), Inline("SOIC-8"), Inline("NULL"), Inline("IGNORE-FOOTPRINT")],
-            [Number("43"), Inline("MISSING")]
+            [Number("43"), Inline(shared ? "SOT-23" : "MISSING")]
         ]);
     }
 

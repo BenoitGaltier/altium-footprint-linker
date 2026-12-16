@@ -41,7 +41,7 @@ public sealed partial class AltiumClient(HttpClient http)
         manufacturerParts { companyName partNumber }
         details {
           parameters { name value } itemParameters { name value }
-          footprints { id name folder { folderId path } }
+          footprints { id name comment revisionInternalId folder { folderId path } }
         }
         """, StringComparison.Ordinal);
 
@@ -67,7 +67,7 @@ public sealed partial class AltiumClient(HttpClient http)
         return new UriBuilder(uri) { Path = "/api/graphql" }.Uri;
     }
 
-    private async Task<JsonElement> Query(Uri endpoint, string token, string query, object variables, CancellationToken ct, bool readOnly = true)
+    private async Task<JsonElement> Query(Uri endpoint, string token, string query, object variables, CancellationToken ct, bool readOnly = true, bool allowFootprintNotFound = false)
     {
         for (var attempt = 0; ; attempt++)
         {
@@ -97,7 +97,12 @@ public sealed partial class AltiumClient(HttpClient http)
                     var root = document.RootElement;
                     // Reject even partial GraphQL responses. Never mistake access errors for an empty library.
                     if (root.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array && errors.GetArrayLength() > 0)
+                    {
+                        if (allowFootprintNotFound && errors.EnumerateArray().All(e =>
+                            Text(e, "message").TrimEnd('.').Equals("Item not found", StringComparison.OrdinalIgnoreCase)))
+                            return JsonSerializer.SerializeToElement(new { desFootprintById = (object?)null });
                         throw new AppException("apiGraphql");
+                    }
                     if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object) throw new AppException("apiFormat");
                     return data.Clone();
                 }
@@ -258,7 +263,8 @@ public sealed partial class AltiumClient(HttpClient http)
 
     private static string Origin(Uri endpoint) => endpoint.GetLeftPart(UriPartial.Authority);
     private static IReadOnlyList<Parameter> Parameters(JsonElement details, string name) => Required(details, name)
-        .EnumerateArray().Select(p => new Parameter(Text(p, "name"), Text(p, "value"))).ToArray();
+        .EnumerateArray().Select(p => new Parameter(Text(p, "name"), Text(p, "value"),
+            Text(p, "type") is { Length: > 0 } type ? type : null, Text(p, "realValue") is { Length: > 0 } realValue ? realValue : null)).ToArray();
     private static IEnumerable<JsonElement> Nodes(JsonElement connection) => Required(connection, "nodes").EnumerateArray();
     private static JsonElement Required(JsonElement parent, string property)
     {

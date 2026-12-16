@@ -74,7 +74,7 @@ async Task<(HttpClient Client,Microsoft.AspNetCore.Builder.WebApplication App,Fa
 async Task<JsonElement> Post(HttpClient client,string path,object body)
 {using var response=await client.PostAsJsonAsync(path,body);var text=await response.Content.ReadAsStringAsync();Check(response.IsSuccessStatusCode,path+" "+text);return JsonDocument.Parse(text.Length==0?"{}":text).RootElement.Clone();}
 async Task<JsonElement> Poll(HttpClient client,string id)
-{for(int i=0;i<300;i++){var result=await client.GetFromJsonAsync<JsonElement>("/api/jobs/"+id);if(result.GetProperty("status").GetString()!="running")return result;await Task.Delay(30);}throw new Exception("Job timeout");}
+{for(int i=0;i<1400;i++){var result=await client.GetFromJsonAsync<JsonElement>("/api/jobs/"+id);if(result.GetProperty("status").GetString()!="running")return result;await Task.Delay(30);}throw new Exception("Job timeout");}
 async Task<JsonElement> Analyze(HttpClient client,string matchField="AU_ID"){var job=await Post(client,"/api/analyze",new{csv,directory=root,matchField});var result=await Poll(client,job.GetProperty("id").GetString()!);Check(result.GetProperty("status").GetString()=="completed",result.ToString());return result.GetProperty("result").Clone();}
 async Task<JsonElement> Apply(HttpClient client,JsonElement plan){var job=await Post(client,"/api/apply",new{planId=plan.GetProperty("id").GetString(),rowIds=plan.GetProperty("rows").EnumerateArray().Where(r=>r.GetProperty("status").GetString()=="ready").Select(r=>r.GetProperty("id").GetString()).ToArray()});return await Poll(client,job.GetProperty("id").GetString()!);}
 await Test("HTTP session security, one upload shared by two AU_ID matches, append verification",async()=>{
@@ -409,6 +409,104 @@ await Test("Australian import rejects an incomplete inventory, a conflicting AUS
     }
 });
 
+async Task<JsonElement> ApplyAustralianSelection(HttpClient client, JsonElement plan, params AustralianSelection[] selections)
+{
+    var action = await Post(client, "/api/australian/apply", new { planId=plan.GetProperty("id").GetString(), selections });
+    var done = await Poll(client, action.GetProperty("id").GetString()!);
+    return done.GetProperty("result").GetProperty("results").Clone();
+}
+
+await Test("Blank AUS_ID can be replaced at item or revision level while preserving typed parameters", async () =>
+{
+    foreach (var revision in new[] { false, true })
+    {
+        var fake = new FakeAltium { AustralianScenario=true, BlankItemAusId=!revision, BlankRevisionAusId=revision };
+        var (client, app, _) = await Host("australian-empty-"+revision, fake);
+        await using (app)
+        using (client)
+        {
+            await Post(client, "/api/connect", new {name="Global",endpoint="fixture.altium.com",token="fixture-token"});
+            var plan = await ScanAustralia(client);
+            var row = plan.GetProperty("rows")[0];
+            var choice = row.GetProperty("choices")[0];
+            Check(row.GetProperty("currentAusId").ValueKind == JsonValueKind.Null && choice.GetProperty("setAusId").GetBoolean());
+            Check(choice.GetProperty("newRevision").GetBoolean() == revision);
+            var results = await ApplyAustralianSelection(client, plan, new AustralianSelection("c1","00042"));
+            Check(results[0].GetProperty("status").GetString() == "completed", results.ToString());
+            Check(fake.RevisionWrites == (revision ? 1 : 0) && fake.ParameterWrites == 1 && fake.Adds == 2);
+            Check(fake.Links[revision ? "c1-new" : "c1"].Count == 3);
+            var repeated = await ScanAustralia(client);
+            Check(repeated.GetProperty("rows")[0].GetProperty("currentAusId").GetString() == "00042");
+            await app.StopAsync();
+        }
+    }
+});
+
+await Test("Existing AUS_ID is displayed independently of a suggested Item, including conflict and no match", () => Sync(() =>
+{
+    var input = AustralianWorkbooks.Read(australianDirectory);
+    var component = new Component("c1","Global","R1","Switch IC",null,"",[],[new("AUS_ID","current")],[]);
+    var rows = AustralianPlanner.Match(input, [component, component with {Id="c2",Description="unrelated"}], new([],[]));
+    Check(rows.All(r => r.CurrentAusId == "current") && rows[1].Status == "unmatched");
+}));
+
+await Test("Australian release ignores a deleted prior asset and reuses the verified replacement across folders", async () =>
+{
+    var sharedRoot = Path.Combine(root,"Australian Shared");
+    var sharedLibrary = Path.Combine(sharedRoot,AustralianWorkbooks.ResourcesFolder);
+    Directory.CreateDirectory(sharedLibrary);
+    AustralianFixture.Write(sharedRoot, shared:true);
+    foreach(var path in Directory.GetFiles(australianResources,"*.PcbLib"))
+        File.Copy(path,Path.Combine(sharedLibrary,Path.GetFileName(path)));
+    var fake = new FakeAltium { AustralianScenario=true, FootprintFolders=[new("fp-folder","Models/Footprints/One"),new("fp-other","Models/Footprints/Two")] };
+    fake.Links["c2"][0]=new{id="original-other",name="PCC-002-000005-2",folder=new{folderId="fp-other",path="Models/Footprints/Two"}};
+    fake.AddDeletedAssociation("c1","SOT-23","old-deleted");
+    var connection = new WorkspaceConnection(new("workspace","Global","https://fixture.altium.com/api/graphql",2,[]),"fixture-token");
+    var file = PcbLibrary.Catalog(sharedLibrary,CancellationToken.None).Files.Single(f=>f.Names.Contains("SOT-23"));
+    var row = new PlanRow("fixture",new(0,"00042","Switch IC","","","","SOT-23"),"c1","First","1","ready",null,file,"SOT-23",[],1);
+    var key = ImportSession.AssetKey(connection,"fp-folder",row);
+    using(var store=new LocalStore(Path.Combine(root,"australian-reuse-across-folders")))
+    {
+        store.Save(new(1,connection,null,null,new Dictionary<string,JournalEntry>
+        {
+            [key]=new(key,connection.Info.Endpoint,"fp-folder","created","old-deleted","SOT-23",DateTimeOffset.UtcNow),
+            [key+":c1"]=new(key+":c1",connection.Info.Endpoint,"fp-folder","complete","old-deleted","SOT-23",DateTimeOffset.UtcNow)
+        }));
+    }
+    var (client, app, _) = await Host("australian-reuse-across-folders", fake);
+    await using (app)
+    using (client)
+    {
+        await Post(client, "/api/connect", new {name="Global",endpoint="fixture.altium.com",token=""});
+        var plan = await ScanAustralia(client, sharedRoot);
+        Check(plan.GetProperty("deletedFootprints").GetInt32() == 1);
+        var results = await ApplyAustralianSelection(client, plan, new("c1","00042"), new("c2","00043"));
+        Check(results.EnumerateArray().All(r=>r.GetProperty("status").GetString()=="completed"), results.ToString());
+        Check(fake.Uploads == 6 && fake.Creates == 2 && fake.Adds == 3 && fake.RemovedLinks == 1);
+        Check(fake.PublishedNames.SequenceEqual(new[]{"PCC-003-0062","PCC-003-0063"}));
+        var reused = results[1].GetProperty("footprints")[0];
+        Check(reused.GetProperty("status").GetString()=="reused" &&
+            reused.GetProperty("footprintId").GetString()==results[0].GetProperty("footprints")[0].GetProperty("footprintId").GetString());
+        await app.StopAsync();
+    }
+});
+
+await Test("Australian release with unavailable remote previews never appends an unverified footprint", async () =>
+{
+    var fake = new FakeAltium { AustralianScenario=true, OmitPublishedPreviews=true };
+    var (client, app, _) = await Host("australian-no-remote-preview", fake);
+    await using (app)
+    using (client)
+    {
+        await Post(client, "/api/connect", new {name="Global",endpoint="fixture.altium.com",token="fixture-token"});
+        var plan = await ScanAustralia(client);
+        var results = await ApplyAustralianSelection(client, plan, new AustralianSelection("c1","00042"));
+        Check(results[0].GetProperty("status").GetString()=="partial" &&
+            results[0].GetProperty("footprints").EnumerateArray().All(f=>f.GetProperty("error").GetString()=="footprintReleaseUnverified"),results.ToString());
+        Check(fake.Creates==2 && fake.Adds==0);
+        await app.StopAsync();
+    }
+});
 if (Environment.GetEnvironmentVariable("AUSTRALIAN_IMPORT_CHECK_DIR") is { Length: > 0 } realDirectory)
 {
     await Test("Read-only verification of the supplied Australian workbooks and resource library", async () =>

@@ -6,7 +6,7 @@ if (key) sessionStorage.setItem('linkerSession', key);
 history.replaceState(null, '', location.pathname);
 const labels = {
   ready:'Prêt', unmatched:'Sans correspondance', reviewRequired:'À vérifier',
-  parameterConflict:'AUS_ID en conflit', revisionParameterEmpty:'AUS_ID vide dans la révision',
+  parameterConflict:'AUS_ID en conflit',
   componentChanged:'Composant modifié depuis le scan', detailsUnavailable:'Détails indisponibles',
   noChange:'Aucune modification disponible', definitionMissing:'Item_ID sans définition',
   ambiguousDefinition:'Item_ID ambigu', noFootprints:'Aucune empreinte dans les colonnes 1–3',
@@ -25,15 +25,19 @@ const labels = {
   planExpired:'Ce rapport a expiré. Relancez le scan.', invalidSelection:'La sélection contient des lignes indisponibles.',
   persistenceRequired:'Le journal local est requis pour l’import.', creationOutcomeUnknown:'Création de l’empreinte à vérifier',
   linkOutcomeUnknown:'Association à vérifier', parameterOutcomeUnknown:'Écriture AUS_ID à vérifier',
-  verificationFailed:'Résultat à vérifier dans Altium', duplicateAustralianSelection:'Un Item australien est sélectionné plusieurs fois.', recoveryMismatch:'La vérification Altium ne correspond pas à la déclaration.',
+  verificationFailed:'Résultat à vérifier dans Altium', duplicateAustralianSelection:'Un Item australien est sélectionné plusieurs fois.', footprintReleaseUnverified:'Fichier ou aperçus introuvables dans Altium. Empreinte non associée.',
+  footprintNamingUnavailable:'Le schéma de révision des empreintes est indisponible dans Altium.',
+  footprintDownloadUnavailable:'Impossible de récupérer le fichier publié dans Altium.',
+  obsoleteFootprintLinkRemains:'Nouveau lien vérifié, ancien lien supprimé encore présent dans Altium.',
+  reused:'empreinte existante réutilisée', recoveryMismatch:'La vérification Altium ne correspond pas à la déclaration.',
   operationInterrupted:'Traitement interrompu', importFailed:'Échec de l’import',
   completed:'Terminé', partial:'Partiel', unknown:'À vérifier', failed:'Échec',
-  updated:'ajouté', present:'déjà présent', pending:'en attente', imported:'associée',
+  updated:'renseigné', revisionUpdated:'renseigné dans une nouvelle révision', present:'déjà présent', pending:'en attente', imported:'associée',
   settingAusId:'AUS_ID', creating:'Création', adding:'Association'
 };
 const label = code => labels[code] ?? code ?? 'Erreur inconnue';
 const phases = {starting:'Démarrage', indexing:'Lecture des classeurs et indexation des empreintes', listing:'Inventaire Global',
-  verifying:'Vérification de l’inventaire', details:'Lecture des champs Value', scoring:'Rapprochement des descriptions et valeurs', matching:'Rapprochement et vérification des composants', importing:'Mise à jour des composants', finished:'Terminé'};
+  verifying:'Vérification de l’inventaire', details:'Lecture des champs Value', checkingPriorImports:'Vérification des anciennes empreintes', scoring:'Rapprochement des descriptions et valeurs', matching:'Rapprochement et vérification des composants', importing:'Mise à jour des composants', finished:'Terminé'};
 const pageSize = 25;
 const number = new Intl.NumberFormat('fr-FR');
 let connected = false, busy = false, running = null, plan = null, exportPlan = null, outcome = null, page = 0;
@@ -93,7 +97,7 @@ function visibleRows() {
     if (!['all','matches','issues','selected'].includes(filter) && filter !== row.status) return false;
     if (!query) return true;
     return searchKey([row.component.name, row.component.description, row.component.category?.path,
-      row.component.id, ...row.values, ...row.choices.flatMap(c => [c.evidence.item, c.ausId, c.evidence.sourceDescription,
+      row.component.id, row.currentAusId, ...row.values, ...row.choices.flatMap(c => [c.evidence.item, c.ausId, c.evidence.sourceDescription,
         ...c.footprints.map(f => f.csv.footprint)])].join(' ')).includes(query);
   });
 }
@@ -135,6 +139,7 @@ function makeRow(row) {
   if (row.values.length) component.append(element('small', 'Value · ' + row.values.join(' / '), 'global-value'));
   if (row.component.category?.path) component.append(element('small', row.component.category.path));
   const item = element('td');
+  item.append(element('strong', 'AUS_ID actuel · ' + (row.currentAusId || 'vide')));
   if (row.choices.length > 1 || (candidate && !row.suggestedItem)) {
     const select = element('select');
     select.dataset.component = id;
@@ -161,8 +166,8 @@ function makeRow(row) {
       element('small', evidence.sourceDescription), element('small', evidence.globalField + ' · ' + evidence.globalText),
       element('small', evidence.reasons.join(' · '), 'match-reasons'));
     if (choice?.setAusId) item.append(element('small', 'AUS_ID → ' + evidence.item));
-    else if (choice?.ausId) item.append(element('small', 'AUS_ID actuel · ' + choice.ausId));
-  } else item.textContent = '—';
+    if (choice?.newRevision) item.append(element('small', 'Créera une nouvelle révision du composant.'));
+  }
   const footprints = element('td');
   const list = element('ul', undefined, 'footprint-list');
   for (const f of candidate?.footprints ?? []) {
@@ -175,6 +180,7 @@ function makeRow(row) {
       li.append(button);
     } else li.append(element('span', f.csv.footprint + ' '));
     li.append(element('span', f.reason ? label(f.reason) : f.status === 'ready' ? 'À ajouter' : label(f.status), 'footprint-state'));
+    if (f.replaceDeletedLink) li.append(element('small', 'Remplace une ancienne empreinte supprimée.'));
     if (f.status === 'ready' && f.destination) li.append(element('small', f.destination.path));
     list.append(li);
   }
@@ -223,7 +229,8 @@ function displayPlan(value) {
   $('outcome').hidden = true;
   $('results').hidden = false;
   $('sourceCounts').textContent = number.format(value.supplierRows) + ' lignes fournisseur · ' + number.format(value.definitionRows) +
-    ' définitions · Value renseignée sur ' + number.format(value.rows.filter(r => r.values.length).length) + ' composants Global';
+    ' définitions · Value renseignée sur ' + number.format(value.rows.filter(r => r.values.length).length) + ' composants Global' +
+    (value.deletedFootprints ? ' · ' + number.format(value.deletedFootprints) + ' anciennes empreintes supprimées à remplacer lors de la réaffectation' : '');
   const metrics = [['Composants Global', value.rows.length], ['Suggestions fortes', value.rows.filter(r => r.suggestedItem).length],
     ['À vérifier', value.rows.filter(r => r.status === 'reviewRequired').length],
     ['Sans correspondance', value.rows.filter(r => r.status === 'unmatched').length]];
@@ -350,9 +357,11 @@ $('togglePage').addEventListener('click', () => {
 $('apply').addEventListener('click', () => {
   const rows = selectedChanges();
   const parameters = rows.filter(({choice}) => choice.setAusId).length;
+  const revisions = rows.filter(({choice}) => choice.newRevision).length;
   const footprints = rows.reduce((count,{choice}) => count + choice.footprints.filter(f => f.status === 'ready').length, 0);
   $('confirmText').textContent = new URL(plan.endpoint).hostname + ' · ' + rows.length + ' composant(s) sélectionné(s)';
-  $('confirmChanges').textContent = parameters + ' champ(s) AUS_ID à renseigner · ' + footprints + ' association(s) d’empreinte à ajouter';
+  $('confirmChanges').textContent = parameters + ' champ(s) AUS_ID à renseigner · ' + footprints + ' association(s) d’empreinte à ajouter' +
+    (revisions ? ' · ' + revisions + ' nouvelle(s) révision(s) de composant' : '');
   $('confirm').showModal();
 });
 $('dismiss').addEventListener('click', () => $('confirm').close());

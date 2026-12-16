@@ -4,9 +4,9 @@ using System.Text.Json;
 
 namespace FootprintLinker;
 
-public sealed record FootprintRef(string Id, string Name, string? FolderId = null, string? FolderPath = null);
+public sealed record FootprintRef(string Id, string Name, string? FolderId = null, string? FolderPath = null, string Comment = "", string RevisionId = "");
 public sealed record ComponentDetails(string Id, string Name, string Revision, Parameter[] Parameters, Parameter[] ItemParameters, FootprintRef[] Footprints,
-    string FolderPath = "", string Description = "", IReadOnlyList<PartChoice>? PartChoices = null);
+    string FolderPath = "", string Description = "", IReadOnlyList<PartChoice>? PartChoices = null, string ItemInternalId = "");
 
 public sealed partial class AltiumClient
 {
@@ -21,8 +21,8 @@ public sealed partial class AltiumClient
             id name revisionId description folder { path }
             manufacturerParts { companyName partNumber }
             details {
-              parameters { name value } itemParameters { name value }
-              footprints { id name folder { folderId path } }
+              itemInternalId parameters { name value type realValue } itemParameters { name value type realValue }
+              footprints { id name comment revisionInternalId folder { folderId path } }
             }
           }
         }
@@ -63,22 +63,22 @@ public sealed partial class AltiumClient
         if (Text(node, "id") != id) throw new AppException("apiFormat");
         return new(id, Text(node, "name"), Text(node, "revisionId"), Parameters(details, "parameters").ToArray(),
             Parameters(details, "itemParameters").ToArray(), ReadFootprints(details),
-            node.TryGetProperty("folder", out var componentFolder) ? Text(componentFolder, "path") : "", Text(node, "description"), ReadParts(node));
+            node.TryGetProperty("folder", out var componentFolder) ? Text(componentFolder, "path") : "", Text(node, "description"), ReadParts(node), Text(details, "itemInternalId"));
     }
     private static FootprintRef[] ReadFootprints(JsonElement details) => Required(details, "footprints").EnumerateArray()
         .Select(f => new FootprintRef(Text(f, "id"), Text(f, "name"),
             f.TryGetProperty("folder", out var folder) ? Text(folder, "folderId") : null,
-            f.TryGetProperty("folder", out var folderPath) ? Text(folderPath, "path") : null)).ToArray();
+            f.TryGetProperty("folder", out var folderPath) ? Text(folderPath, "path") : null, Text(f, "comment"), Text(f, "revisionInternalId"))).ToArray();
 
     private static PartChoice[] ReadParts(JsonElement node) => Required(node, "manufacturerParts").EnumerateArray()
         .Select(p => new PartChoice(Text(p, "companyName"), Text(p, "partNumber"))).ToArray();
 
-    public async Task<string> Upload(WorkspaceConnection workspace, byte[] bytes, string filename, CancellationToken ct)
+    public async Task<string> Upload(WorkspaceConnection workspace, byte[] bytes, string filename, CancellationToken ct, string contentType = "application/octet-stream")
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(new Uri(workspace.Info.Endpoint), "/api/files/File/Upload"));
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", workspace.Token);
         using var form = new MultipartFormDataContent();
-        var content = new ByteArrayContent(bytes); content.Headers.ContentType = new("application/octet-stream");
+        var content = new ByteArrayContent(bytes); content.Headers.ContentType = new(contentType);
         form.Add(content, "file", filename); request.Content = form;
         try
         {
@@ -115,15 +115,27 @@ public sealed partial class AltiumClient
         }
         """;
 
-    public async Task SetAustralianId(WorkspaceConnection workspace, string componentId, string item, CancellationToken ct)
+    public const string UpdateAustralianRevisionIdQuery = """
+        mutation SetAustralianRevisionId($input: DesUpdateComponentRevisionParametersInput!) {
+          desUpdateComponentRevisionParameters(input: $input) { componentId errors { message } }
+        }
+        """;
+
+    public async Task<string> SetAustralianId(WorkspaceConnection workspace, ComponentDetails current, string item, bool revision, CancellationToken ct)
     {
-        var data = await Query(new(workspace.Info.Endpoint), workspace.Token, UpdateAustralianIdQuery, new
+        var existing = revision ? current.Parameters : current.ItemParameters;
+        var replace = existing.Any(AustralianPlanner.IsAusId);
+        var replacement = new Parameter(AustralianPlanner.Field, item, "TEXT");
+        IEnumerable<Parameter> parameters = replace ? existing.Where(p => !AustralianPlanner.IsAusId(p)).Append(replacement) : [replacement];
+        var data = await Query(new(workspace.Info.Endpoint), workspace.Token, revision ? UpdateAustralianRevisionIdQuery : UpdateAustralianIdQuery, new
         {
-            input = new { componentId, replaceExisting = false, parameters = new[] { new { name = AustralianPlanner.Field, value = item } } }
+            input = new { componentId = current.Id, replaceExisting = replace, parameters = parameters.ToArray() }
         }, ct, readOnly: false);
-        var payload = Required(data, "desUpdateComponentItemParameters");
+        var payload = Required(data, revision ? "desUpdateComponentRevisionParameters" : "desUpdateComponentItemParameters");
         CheckPayload(payload);
-        if (Text(payload, "componentId") != componentId) throw new AppException("apiFormat");
+        var id = Text(payload, "componentId");
+        if (id.Length == 0 || !revision && id != current.Id) throw new AppException("apiFormat");
+        return id;
     }
     private static void CheckPayload(JsonElement payload)
     {

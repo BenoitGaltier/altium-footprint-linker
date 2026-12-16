@@ -137,6 +137,36 @@ public static class PcbLibrary
             }
         }
     }
+    // OLE directory timestamps and sector allocation can differ between two extractions.
+    // Hash the directory structure and the complete contents of every logical stream.
+    internal static byte[] ReleasedContentHash(Stream file)
+    {
+        using var root = OpenMcdf.RootStorage.Open(file, OpenMcdf.StorageModeFlags.LeaveOpen);
+        using var content = new MemoryStream();
+        using var signature = new BinaryWriter(content, Encoding.UTF8, leaveOpen: true);
+        void HashStorage(OpenMcdf.Storage storage, int depth)
+        {
+            if (depth > 32) throw new InvalidDataException();
+            var children = storage.EnumerateEntries().OrderBy(e => e.Name, StringComparer.Ordinal).ToArray();
+            signature.Write(children.Length);
+            foreach (var child in children)
+            {
+                signature.Write(child.Name);
+                signature.Write(child.Type == OpenMcdf.EntryType.Storage);
+                if (child.Type == OpenMcdf.EntryType.Storage) HashStorage(storage.OpenStorage(child.Name), depth + 1);
+                else if (child.Type == OpenMcdf.EntryType.Stream)
+                {
+                    using var stream = storage.OpenStream(child.Name);
+                    signature.Write(SHA256.HashData(stream));
+                }
+                else throw new InvalidDataException();
+            }
+        }
+        HashStorage(root, 0);
+        signature.Flush();
+        return SHA256.HashData(content.GetBuffer().AsSpan(0, checked((int)content.Length)));
+    }
+
     public static string[] Names(string path)
     {
         var root = Open(path);

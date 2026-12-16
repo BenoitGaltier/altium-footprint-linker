@@ -181,7 +181,7 @@ public sealed partial class ImportSession
         lock (sync)
         {
             var existing = state.Journal.GetValueOrDefault(key);
-            state.Journal[key] = new(key, existing?.Endpoint ?? state.Connection!.Info.Endpoint, existing?.FolderId ?? folderId, stage, id, name, DateTimeOffset.UtcNow, componentId ?? existing?.ComponentId);
+            state.Journal[key] = new(key, existing?.Endpoint ?? state.Connection!.Info.Endpoint, folderId, stage, id, name, DateTimeOffset.UtcNow, componentId ?? existing?.ComponentId);
             Persist(); // Must reach disk before a remote mutation begins.
         }
     }
@@ -299,7 +299,7 @@ public sealed partial class ImportSession
                 var detail = await altium.Details(connection, entry.ComponentId!, ct);
                 var action = AustralianPlanner.ParameterState(detail, entry.Name).Action;
                 if (action == "present") Record(request.Key, "complete", null, entry.Name, "", entry.ComponentId);
-                else if (action == "set" && request.FootprintId == "ABSENT")
+                else if ((action is "set" or "setRevision") && request.FootprintId == "ABSENT")
                     Record(request.Key, "manuallyVerifiedAbsent", null, entry.Name, "", entry.ComponentId);
                 else throw new AppException("recoveryMismatch");
             }

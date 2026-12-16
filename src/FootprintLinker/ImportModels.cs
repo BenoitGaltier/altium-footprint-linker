@@ -6,7 +6,7 @@ public sealed record LibraryFile(string Path, string RelativePath, string Sha256
 public sealed record LibraryCatalog(LibraryFile[] Files, string[] Warnings);
 public sealed record PlanRow(string Id, CsvRow Csv, string? ComponentId, string? ComponentName, string? Revision,
     string Status, string? Reason, LibraryFile? File, string? InternalName, string[] ExistingFootprints, int Matches,
-    LibraryFolder? Destination = null, string? DestinationSource = null);
+    LibraryFolder? Destination = null, string? DestinationSource = null, bool ReplaceDeletedLink = false);
 public sealed record ImportPlan(string Id, DateTimeOffset CreatedAt, string Endpoint, string Directory, string MatchField,
     PlanRow[] Rows, InventoryDiagnostics Diagnostics, string[] Warnings);
 public sealed record AnalyzeRequest(string Csv, string Directory, string MatchField = "AU_ID");

@@ -3,7 +3,7 @@
     <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
     <AssemblyName>FootprintLinker</AssemblyName><RootNamespace>FootprintLinker</RootNamespace>
-    <Version>1.4.0</Version><TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Version>1.5.0</Version><TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <PropertyGroup Condition="'$(AustralianApp)' == 'true'">
     <AssemblyName>AustralianComponentImport</AssemblyName>
@@ -14,6 +14,7 @@
     <ProjectReference Include="../../vendor/AltiumSharp/src/OriginalCircuit.Altium/OriginalCircuit.Altium.csproj" />
     <ProjectReference Include="../../vendor/AltiumSharp/src/OriginalCircuit.Altium.Rendering.Core/OriginalCircuit.Altium.Rendering.Core.csproj" />
     <ProjectReference Include="../../vendor/AltiumSharp/shared/OriginalCircuit.Eda.Rendering/src/OriginalCircuit.Eda.Rendering.Svg/OriginalCircuit.Eda.Rendering.Svg.csproj" />
+    <ProjectReference Include="../../vendor/AltiumSharp/src/OriginalCircuit.Altium.Rendering.Raster/OriginalCircuit.Altium.Rendering.Raster.csproj" />
     <ProjectReference Include="../../vendor/AltiumSharp/src/OriginalCircuit.Altium.Rendering.Gltf/OriginalCircuit.Altium.Rendering.Gltf.csproj" />
     <ProjectReference Include="../../vendor/AltiumSharp/shared/OriginalCircuit.Eda.Abstractions/src/OriginalCircuit.Eda.Abstractions/OriginalCircuit.Eda.Abstractions.csproj" />
   </ItemGroup>
