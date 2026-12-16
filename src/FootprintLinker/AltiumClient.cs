@@ -35,6 +35,16 @@ public sealed partial class AltiumClient(HttpClient http)
           }
         }
         """;
+    private static readonly string AustralianComponentsQuery = ComponentsQuery.Replace(
+        "manufacturerParts { companyName partNumber }",
+        """
+        manufacturerParts { companyName partNumber }
+        details {
+          parameters { name value } itemParameters { name value }
+          footprints { id name folder { folderId path } }
+        }
+        """, StringComparison.Ordinal);
+
     public const string DetailsQuery = """
         query LensComponentDetails($id: ID!) {
           desComponentById(id: $id) {
@@ -122,7 +132,7 @@ public sealed partial class AltiumClient(HttpClient http)
     }
 
     private async Task<(Component[] Components, InventoryDiagnostics Diagnostics, string Fingerprint)> ReadInventory(
-        WorkspaceConnection workspace, Action<ScanProgress> progress, CancellationToken ct, string phase)
+        WorkspaceConnection workspace, Action<ScanProgress> progress, CancellationToken ct, string phase, bool includeAustralianDetails)
     {
         var byId = new Dictionary<string, Component>(StringComparer.Ordinal);
         var seen = new HashSet<string>();
@@ -133,7 +143,7 @@ public sealed partial class AltiumClient(HttpClient http)
         int pages = 0, rowsRead = 0;
         do
         {
-            var data = await Query(endpoint, workspace.Token, ComponentsQuery,
+            var data = await Query(endpoint, workspace.Token, includeAustralianDetails ? AustralianComponentsQuery : ComponentsQuery,
                 new { first = PageSize, after, workspace = Origin(endpoint) }, ct);
             var connection = Required(Required(data, "desLibrary"), "components");
             var pageTotal = connection.GetProperty("totalCount").GetInt32();
@@ -150,10 +160,22 @@ public sealed partial class AltiumClient(HttpClient http)
                 var component = new Component(id, Text(node, "name"), Text(node, "revisionId"), Text(node, "description"),
                     node.TryGetProperty("componentType", out var category) ? ParseCategory(category) : null,
                     node.TryGetProperty("folder", out var folder) ? Text(folder, "path") : "", [], [],
-                    Required(node, "manufacturerParts").EnumerateArray().Select(p => new PartChoice(Text(p, "companyName"), Text(p, "partNumber"))).ToArray());
+                    ReadParts(node));
+                if (includeAustralianDetails)
+                {
+                    var details = Required(node, "details");
+                    component = component with
+                    {
+                        Parameters = Parameters(details, "parameters"),
+                        ItemParameters = Parameters(details, "itemParameters"),
+                        Footprints = ReadFootprints(details)
+                    };
+                }
                 if (byId.TryGetValue(id, out var previous) && (previous.Name != component.Name || previous.Revision != component.Revision ||
                     previous.Description != component.Description || previous.Category != component.Category || previous.Folder != component.Folder ||
-                    !previous.PartChoices.SequenceEqual(component.PartChoices))) changedComponents.Add(id);
+                    !previous.PartChoices.SequenceEqual(component.PartChoices) || !previous.Parameters.SequenceEqual(component.Parameters) ||
+                    !previous.ItemParameters.SequenceEqual(component.ItemParameters) ||
+                    !(previous.Footprints ?? []).SequenceEqual(component.Footprints ?? []))) changedComponents.Add(id);
                 byId[id] = component;
             }
             progress(new(workspace.Info.Slot, phase, byId.Count, pageTotal));
@@ -171,7 +193,10 @@ public sealed partial class AltiumClient(HttpClient http)
         var components = byId.Values.ToArray();
         var canonical = components.OrderBy(c => c.Id, StringComparer.Ordinal).Select(c => new {
             c.Id, c.Name, c.Revision, c.Description, c.Category, c.Folder,
-            Parts = c.PartChoices.OrderBy(p => p.Manufacturer, StringComparer.Ordinal).ThenBy(p => p.Mpn, StringComparer.Ordinal)
+            Parts = c.PartChoices.OrderBy(p => p.Manufacturer, StringComparer.Ordinal).ThenBy(p => p.Mpn, StringComparer.Ordinal),
+            Parameters = c.Parameters.OrderBy(p => p.Name, StringComparer.Ordinal).ThenBy(p => p.Value, StringComparer.Ordinal),
+            ItemParameters = c.ItemParameters.OrderBy(p => p.Name, StringComparer.Ordinal).ThenBy(p => p.Value, StringComparer.Ordinal),
+            c.Footprints
         });
         var fingerprint = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(canonical)));
         return (components, new(workspace.Info.Slot, workspace.Info.Name, pages, rowsRead,
@@ -179,9 +204,9 @@ public sealed partial class AltiumClient(HttpClient http)
     }
 
     public async Task<IReadOnlyList<Component>> Load(WorkspaceConnection workspace, Action<ScanProgress> progress, CancellationToken ct,
-        Action<InventoryDiagnostics>? inventoryReport = null, bool hydrate = true)
+        Action<InventoryDiagnostics>? inventoryReport = null, bool hydrate = true, bool includeAustralianDetails = false)
     {
-        var inventory = await ReadInventory(workspace, progress, ct, "listing");
+        var inventory = await ReadInventory(workspace, progress, ct, "listing", includeAustralianDetails);
         var diagnostics = inventory.Diagnostics;
         // A stable under-reported counter is informational only after a second complete,
         // independent cursor traversal returns the same IDs and comparison-relevant metadata.
@@ -190,7 +215,7 @@ public sealed partial class AltiumClient(HttpClient http)
         {
             try
             {
-                var verification = await ReadInventory(workspace, progress, ct, "verifying");
+                var verification = await ReadInventory(workspace, progress, ct, "verifying", includeAustralianDetails);
                 var matches = inventory.Fingerprint == verification.Fingerprint &&
                     diagnostics.ReportedTotals.SequenceEqual(verification.Diagnostics.ReportedTotals) &&
                     verification.Diagnostics.Warnings.SequenceEqual(new[] { "reportedCountMismatch" });
@@ -208,7 +233,7 @@ public sealed partial class AltiumClient(HttpClient http)
         }
         inventoryReport?.Invoke(diagnostics);
         var components = inventory.Components;
-        if (!hydrate) return components;
+        if (!hydrate || includeAustralianDetails) return components;
         var endpoint = new Uri(workspace.Info.Endpoint);
 
         var hydrated = new Component[components.Length];

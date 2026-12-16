@@ -17,7 +17,7 @@
 <main>
   <div class="introduction">
     <h1>Enrichir la bibliothèque Global</h1>
-    <p>Rapprochez les descriptions des composants, puis ajoutez leur identifiant <code>AUS_ID</code> et leurs empreintes australiennes.</p>
+    <p>Comparez Description et Value avec le classeur australien, puis ajoutez l’identifiant <code>AUS_ID</code> et leurs empreintes australiennes.</p>
   </div>
   <section class="source-grid" aria-label="Configuration du scan">
     <form class="card" id="connection">
@@ -54,14 +54,14 @@
     <div class="review-tools">
       <input type="search" id="search" placeholder="Composant, description, Item ou empreinte" aria-label="Rechercher dans les composants">
       <select id="filter" aria-label="Filtrer par état">
-        <option value="all">Tous les composants</option><option value="ready">Prêts à importer</option>
+        <option value="matches">Avec une proposition</option><option value="all">Tous les composants</option><option value="ready">Prêts à importer</option><option value="reviewRequired">Rapprochements à vérifier</option>
         <option value="issues">Points à vérifier</option><option value="unmatched">Sans correspondance</option>
         <option value="selected">Sélection</option>
       </select>
       <button id="togglePage" type="button" class="quiet">Sélectionner la page</button>
     </div>
     <div class="table-wrap">
-      <table><thead><tr><th scope="col">Choix</th><th scope="col">Composant Global</th><th scope="col">Item / AUS_ID</th><th scope="col">Empreintes</th><th scope="col">État</th></tr></thead><tbody id="rows"></tbody></table>
+      <table><thead><tr><th scope="col">Choix</th><th scope="col">Composant Global</th><th scope="col">Item et preuves du rapprochement</th><th scope="col">Empreintes</th><th scope="col">État</th></tr></thead><tbody id="rows"></tbody></table>
     </div>
     <div class="review-footer">
       <div class="pagination"><button id="previous" type="button" class="quiet">Précédent</button><span id="paging"></span><button id="next" type="button" class="quiet">Suivant</button></div>

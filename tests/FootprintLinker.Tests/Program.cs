@@ -234,7 +234,7 @@ await Test("Australian XLSX joins use headers, all three footprint columns and p
     var part = new Component("c1","Part","1"," Switch\tIC ",null,"",[],[],[]);
     var catalog = PcbLibrary.Catalog(australianResources, CancellationToken.None);
     var result = AustralianPlanner.Match(sources, [part, part with { Id = "missing", Description = "" }], catalog);
-    Check(result[0].Item == "00042" && result[0].Footprints.Length == 2 && result[0].Footprints.All(f => f.File is not null));
+    Check(result[0].SuggestedItem == "00042" && result[0].Choices[0].Footprints.Length == 2 && result[0].Choices[0].Footprints.All(f => f.File is not null));
     Check(result[1].Status == "unmatched");
 }));
 
@@ -243,20 +243,69 @@ await Test("Australian match blocks ambiguous descriptions and surfaces conflict
     var sources = AustralianWorkbooks.Read(australianDirectory);
     var part = new Component("c1","Part","1","switch IC",null,"",[],[],[]);
     Check(AustralianPlanner.Match(sources, [part, part with { Id = "c2" }], new([],[]))
-        .All(r => r.Status == "ambiguousDescription"));
+        .All(r => r.SuggestedItem is null && r.Choices.Length == 1));
     var ambiguous = sources with { Suppliers = [.. sources.Suppliers, new("999", "Switch IC")] };
-    Check(AustralianPlanner.Match(ambiguous, [part], new([],[])).Single().Status == "ambiguousDescription");
+    Check(AustralianPlanner.Match(ambiguous, [part], new([],[])).Single() is { SuggestedItem: null, Choices.Length: 2 });
     var file = new LibraryFile("source","source","hash",["SOT-23"]);
     var duplicate = new LibraryFile("duplicate","duplicate","hash",["sot-23"]);
     var distinct = new LibraryFile("other","other","different",["SOT-23"]);
     var copies = AustralianPlanner.Match(sources, [part], new([file,duplicate],[])).Single();
-    Check(copies.Footprints[0].File is not null && copies.Footprints[1].Reason == "fileNotFound");
-    Check(AustralianPlanner.Match(sources, [part], new([file,distinct],[])).Single().Footprints[0].Reason == "ambiguousFile");
+    Check(copies.Choices[0].Footprints[0].File is not null && copies.Choices[0].Footprints[1].Reason == "fileNotFound");
+    Check(AustralianPlanner.Match(sources, [part], new([file,distinct],[])).Single().Choices[0].Footprints[0].Reason == "ambiguousFile");
 }));
 
-async Task<JsonElement> ScanAustralia(HttpClient client)
+await Test("Australian matching compares Value, metric units and shifted descriptions while rejecting conflicting ratings", () => Sync(() =>
 {
-    var job = await Post(client, "/api/australian/scan", new { directory = australianDirectory });
+    var part = new Component("c1", "Ceramic C", "1", "Capacitor ceramic SMD 0603, 50 V, X7R", null, "",
+        [new("Value", "0.1µF")], [], []);
+    var suppliers = new AustralianSupplier[]
+    {
+        new("same", "CAP CER 100NF 50V X7R 0603"),
+        new("voltage", "CAP CER 100NF 25V X7R 0603"),
+        new("nominal", "CAP CER 10NF 50V X7R 0603"),
+        new("dielectric", "CAP CER 100NF 50V C0G 0603"),
+        new("package", "CAP CER 100NF 50V X7R 1206"),
+        new("similar", "CAP CER 100NF X7R")
+    };
+    var result = AustralianPlanner.Match(new(suppliers, []), [part], new([],[])).Single();
+    Check(result.SuggestedItem == "same" && result.Choices.Select(c => c.Evidence.Item).SequenceEqual(new[]{"same","similar"}));
+    Check(result.Choices[0].Evidence.Reasons.Contains("Même capacité"));
+    var resistor = part with { Description = "Résistance, 1 %, 1/4 W, 0805", Parameters = [new("Value", "4K7")] };
+    var resistorSuppliers = new AustralianSupplier[] { new("r","RES 4.7K OHM 0.25W 1% 0805"), new("other","RES 47K 0.25W 1% 0805") };
+    result = AustralianPlanner.Match(new(resistorSuppliers, []), [resistor], new([],[])).Single();
+    Check(result.Choices.Length == 1 && result.Choices[0].Evidence.Reasons.Contains("Puissance"));
+}));
+
+await Test("Australian matching distinguishes milliohms from megaohms and AC from DC", () => Sync(() =>
+{
+    var part = new Component("c1", "Shunt", "1", "Resistor 10 mΩ 1 W", null, "", [], [], []);
+    var resistors = new AustralianSupplier[] { new("shunt", "RES 0.01 OHM 1W"), new("mega", "RES 10 MΩ 1W") };
+    var result = AustralianPlanner.Match(new(resistors, []), [part], new([],[])).Single();
+    Check(result.Choices.Select(c => c.Evidence.Item).SequenceEqual(new[]{"shunt"}));
+    var partAc = part with { Description = "ACME123 Relay, 24 VAC", Parameters = [new("Value","ACME123")] };
+    var relays = new AustralianSupplier[] { new("ac","RELAY ACME123 24VAC"), new("dc","RELAY ACME123 24VDC") };
+    result = AustralianPlanner.Match(new(relays, []), [partAc], new([],[])).Single();
+    Check(result.Choices.Select(c => c.Evidence.Item).SequenceEqual(new[]{"ac"}));
+}));
+await Test("Australian matching accepts reference formatting and keeps weak or contradictory candidates for manual comparison", () => Sync(() =>
+{
+    var part = new Component("c1", "BJT", "1", "NPN Bipolar Transistor", null, "",
+        [new("Value", "BC847B-215")], [], [new("Nexperia", "BC847B,215")]);
+    var suppliers = new AustralianSupplier[] { new("same", "TRANSISTOR NPN BC847B,215"), new("wrong", "TRANSISTOR NPN BC847C,215") };
+    var result = AustralianPlanner.Match(new(suppliers, []), [part], new([],[])).Single();
+    Check(result.SuggestedItem == "same" && result.Choices.Length == 1);
+    var capacitor = part with { Description = "Cap Ceramic 100nF 50V X7R 0603", Parameters = [new("Value","1µF")], PartChoices = [] };
+    var caps = new AustralianSupplier[] { new("desc", "CAP CER 100NF X7R 0603 50V"), new("val", "CAP CER 1UF X7R 0603 50V") };
+    result = AustralianPlanner.Match(new(caps, []), [capacitor], new([],[])).Single();
+    Check(result.SuggestedItem is null && result.Choices.Length == 2 &&
+        result.Choices.All(c => c.Evidence.Reasons.Contains("Value et description Global divergent")));
+    var weak = capacitor with { Description = "Capacitor", Parameters = [new("Value","100nF")] };
+    result = AustralianPlanner.Match(new(caps, []), [weak], new([],[])).Single();
+    Check(result.SuggestedItem is null && result.Choices.Length == 1);
+}));
+async Task<JsonElement> ScanAustralia(HttpClient client, string? directory = null)
+{
+    var job = await Post(client, "/api/australian/scan", new { directory = directory ?? australianDirectory });
     var done = await Poll(client, job.GetProperty("id").GetString()!);
     Check(done.GetProperty("status").GetString() == "completed", done.ToString());
     return done.GetProperty("result").Clone();
@@ -273,13 +322,13 @@ await Test("Australian browser workflow previews and appends two footprints for 
         var plan = await ScanAustralia(client);
         var id = plan.GetProperty("id").GetString();
         var rows = plan.GetProperty("rows");
-        Check(rows.GetArrayLength() == 2 && rows[0].GetProperty("item").GetString() == "00042");
-        Check(rows[1].GetProperty("footprints")[0].GetProperty("reason").GetString() == "fileNotFound");
-        var footprint = rows[0].GetProperty("footprints")[0].GetProperty("id").GetString();
+        Check(rows.GetArrayLength() == 2 && rows[0].GetProperty("suggestedItem").GetString() == "00042" && rows[0].GetProperty("values")[0].GetString() == "Switch IC");
+        Check(rows[1].GetProperty("choices")[0].GetProperty("footprints")[0].GetProperty("reason").GetString() == "fileNotFound");
+        var footprint = rows[0].GetProperty("choices")[0].GetProperty("footprints")[0].GetProperty("id").GetString();
         var preview = await Post(client, "/api/australian/preview", new { planId = id, rowId = footprint });
         Check(preview.GetProperty("renderedModels").GetInt32() == 1 && preview.GetProperty("layers").GetArrayLength() > 2);
         Check(fake.ParameterWrites == 0 && fake.Uploads == 0 && fake.Creates == 0 && fake.Adds == 0);
-        var job = await Post(client, "/api/australian/apply", new { planId = id, componentIds = new[]{"c1"} });
+        var job = await Post(client, "/api/australian/apply", new { planId = id, selections = new[]{new {componentId="c1",item="00042"}} });
         var done = await Poll(client, job.GetProperty("id").GetString()!);
         var applied = done.GetProperty("result").GetProperty("results")[0];
         Check(applied.GetProperty("status").GetString() == "completed", done.ToString());
@@ -292,6 +341,49 @@ await Test("Australian browser workflow previews and appends two footprints for 
     }
 });
 
+var reviewDirectory = Path.Combine(root, "Australian Review");
+Directory.CreateDirectory(Path.Combine(reviewDirectory, AustralianWorkbooks.ResourcesFolder));
+AustralianFixture.Write(reviewDirectory, ambiguous: true);
+await Test("Australian ambiguous matches require an explicit Item and use only that Item", async () =>
+{
+    var (client, app, fake) = await Host("australian-review", new() { AustralianScenario = true });
+    await using (app)
+    using (client)
+    {
+        await Post(client, "/api/connect", new { name = "Global", endpoint = "fixture.altium.com", token = "fixture-token" });
+        var plan = await ScanAustralia(client, reviewDirectory);
+        var row = plan.GetProperty("rows")[0];
+        Check(row.GetProperty("status").GetString() == "reviewRequired" && row.GetProperty("choices").GetArrayLength() == 2);
+        Check(row.GetProperty("suggestedItem").ValueKind == JsonValueKind.Null && fake.ParameterWrites == 0);
+        var planId = plan.GetProperty("id").GetString();
+        using var rejected = await client.PostAsJsonAsync("/api/australian/apply", new { planId,
+            selections = new[]{new {componentId="c1",item="not a candidate"}} });
+        Check(rejected.StatusCode == HttpStatusCode.BadRequest && fake.ParameterWrites == 0);
+        var action = await Post(client, "/api/australian/apply", new { planId, selections = new[]{new {componentId="c1",item="00999"}} });
+        var result = await Poll(client, action.GetProperty("id").GetString()!);
+        Check(result.GetProperty("result").GetProperty("results")[0].GetProperty("status").GetString() == "completed");
+        Check(fake.AustralianIds["c1"] == "00999" && fake.ParameterWrites == 1 && fake.Creates == 0 && fake.Adds == 0);
+        await app.StopAsync();
+    }
+});
+await Test("Australian apply revalidates the Value used to select the Item", async () =>
+{
+    var fake = new FakeAltium { AustralianScenario = true };
+    var (client, app, _) = await Host("australian-value-drift", fake);
+    await using (app)
+    using (client)
+    {
+        await Post(client, "/api/connect", new { name = "Global", endpoint = "fixture.altium.com", token = "fixture-token" });
+        var plan = await ScanAustralia(client);
+        fake.ChangedAustralianValue = true;
+        var job = await Post(client, "/api/australian/apply", new { planId = plan.GetProperty("id").GetString(),
+            selections = new[]{new {componentId="c1",item="00042"}} });
+        var result = await Poll(client, job.GetProperty("id").GetString()!);
+        Check(result.GetProperty("result").GetProperty("results")[0].GetProperty("error").GetString() == "componentChanged");
+        Check(fake.ParameterWrites == 0 && fake.Creates == 0 && fake.Adds == 0);
+        await app.StopAsync();
+    }
+});
 await Test("Australian import rejects an incomplete inventory, a conflicting AUS_ID and a forged selection", async () =>
 {
     var fake = new FakeAltium { AustralianScenario = true, PartialInventory = true };
@@ -303,13 +395,13 @@ await Test("Australian import rejects an incomplete inventory, a conflicting AUS
         await Post(client, "/api/connect", new { name = "Global", endpoint = "fixture.altium.com", token = "fixture-token" });
         var plan = await ScanAustralia(client);
         Check(plan.GetProperty("rows")[0].GetProperty("status").GetString() == "parameterConflict");
-        var response = await client.PostAsJsonAsync("/api/australian/apply", new { planId = plan.GetProperty("id").GetString(), componentIds = new[]{"c2"} });
+        var response = await client.PostAsJsonAsync("/api/australian/apply", new { planId = plan.GetProperty("id").GetString(), selections = new[]{new {componentId="c2",item="00043"}} });
         Check(response.StatusCode == HttpStatusCode.Conflict);
         fake.PartialInventory = false;
         plan = await ScanAustralia(client);
         foreach (var target in new[]{"c1","unknown"})
         {
-            response = await client.PostAsJsonAsync("/api/australian/apply", new { planId = plan.GetProperty("id").GetString(), componentIds = new[]{target} });
+            response = await client.PostAsJsonAsync("/api/australian/apply", new { planId = plan.GetProperty("id").GetString(), selections = new[]{new {componentId=target,item="00042"}} });
             Check(response.StatusCode == HttpStatusCode.BadRequest);
         }
         Check(fake.ParameterWrites == 0 && fake.Creates == 0 && fake.Adds == 0);
@@ -326,7 +418,7 @@ if (Environment.GetEnvironmentVariable("AUSTRALIAN_IMPORT_CHECK_DIR") is { Lengt
         var descriptions = sources.Suppliers.GroupBy(r => AustralianPlanner.DescriptionKey(r.Description), AustralianPlanner.Descriptions)
             .Select((group,i) => new Component("fixture-" + i, "Fixture", "1", group.Key, null, "", [], [], [])).ToArray();
         var candidates = AustralianPlanner.Match(sources, descriptions, catalog);
-        var resources = candidates.SelectMany(row => row.Footprints).Where(footprint => footprint.File is not null).ToArray();
+        var resources = candidates.SelectMany(row => row.Choices).SelectMany(choice => choice.Footprints).Where(footprint => footprint.File is not null).ToArray();
         Check(sources.Suppliers.Length > 0 && sources.Definitions.Length > 0 && catalog.Files.Length > 0 && resources.Length > 0);
         var previews = 0;
         foreach (var footprint in resources.DistinctBy(f => f.InternalName).Take(12))
@@ -347,7 +439,7 @@ if (args.Contains("--australian-preview"))
     using (client)
     {
         await Post(client, "/api/connect", new { name = "Global fixture", endpoint = "fixture.altium.com", token = "fixture-token" });
-        await ScanAustralia(client);
+        await ScanAustralia(client, reviewDirectory);
         Console.WriteLine("AUSTRALIAN PREVIEW " + client.BaseAddress + "australian#session=" + AppHost.SessionKey(app));
         await app.WaitForShutdownAsync();
     }

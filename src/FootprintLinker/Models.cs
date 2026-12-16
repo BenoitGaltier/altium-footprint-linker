@@ -6,7 +6,7 @@ public sealed record PartChoice(string Manufacturer, string Mpn);
 public sealed record Component(
     string Id, string Name, string Revision, string Description, Category? Category,
     string Folder, IReadOnlyList<Parameter> Parameters, IReadOnlyList<Parameter> ItemParameters,
-    IReadOnlyList<PartChoice> PartChoices, string? DetailError = null);
+    IReadOnlyList<PartChoice> PartChoices, string? DetailError = null, IReadOnlyList<FootprintRef>? Footprints = null);
 public sealed record WorkspaceInfo(string Slot, string Name, string Endpoint, int ComponentCount, IReadOnlyList<Category> Categories, bool Restored = false);
 public sealed record WorkspaceConnection(WorkspaceInfo Info, string Token);
 public sealed record ConnectRequest(string Name, string Endpoint, string Token);

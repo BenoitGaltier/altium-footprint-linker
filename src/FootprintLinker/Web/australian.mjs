@@ -5,7 +5,7 @@ const key = new URLSearchParams(location.hash.slice(1)).get('session') ?? sessio
 if (key) sessionStorage.setItem('linkerSession', key);
 history.replaceState(null, '', location.pathname);
 const labels = {
-  ready:'Prêt', unmatched:'Sans correspondance', ambiguousDescription:'Description ambiguë',
+  ready:'Prêt', unmatched:'Sans correspondance', reviewRequired:'À vérifier',
   parameterConflict:'AUS_ID en conflit', revisionParameterEmpty:'AUS_ID vide dans la révision',
   componentChanged:'Composant modifié depuis le scan', detailsUnavailable:'Détails indisponibles',
   noChange:'Aucune modification disponible', definitionMissing:'Item_ID sans définition',
@@ -25,7 +25,7 @@ const labels = {
   planExpired:'Ce rapport a expiré. Relancez le scan.', invalidSelection:'La sélection contient des lignes indisponibles.',
   persistenceRequired:'Le journal local est requis pour l’import.', creationOutcomeUnknown:'Création de l’empreinte à vérifier',
   linkOutcomeUnknown:'Association à vérifier', parameterOutcomeUnknown:'Écriture AUS_ID à vérifier',
-  verificationFailed:'Résultat à vérifier dans Altium', recoveryMismatch:'La vérification Altium ne correspond pas à la déclaration.',
+  verificationFailed:'Résultat à vérifier dans Altium', duplicateAustralianSelection:'Un Item australien est sélectionné plusieurs fois.', recoveryMismatch:'La vérification Altium ne correspond pas à la déclaration.',
   operationInterrupted:'Traitement interrompu', importFailed:'Échec de l’import',
   completed:'Terminé', partial:'Partiel', unknown:'À vérifier', failed:'Échec',
   updated:'ajouté', present:'déjà présent', pending:'en attente', imported:'associée',
@@ -33,11 +33,12 @@ const labels = {
 };
 const label = code => labels[code] ?? code ?? 'Erreur inconnue';
 const phases = {starting:'Démarrage', indexing:'Lecture des classeurs et indexation des empreintes', listing:'Inventaire Global',
-  verifying:'Vérification de l’inventaire', matching:'Rapprochement et vérification des composants', importing:'Mise à jour des composants', finished:'Terminé'};
+  verifying:'Vérification de l’inventaire', details:'Lecture des champs Value', scoring:'Rapprochement des descriptions et valeurs', matching:'Rapprochement et vérification des composants', importing:'Mise à jour des composants', finished:'Terminé'};
 const pageSize = 25;
 const number = new Intl.NumberFormat('fr-FR');
 let connected = false, busy = false, running = null, plan = null, exportPlan = null, outcome = null, page = 0;
 const selected = new Set();
+const chosenItems = new Map();
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -64,7 +65,7 @@ const preview = createPreview((_, method, body) => api('australian/preview', met
 function controls() {
   for (const id of ['connect','endpoint','token','directory','browse','fallback','journalEntry','recoveryValue']) $(id).disabled = busy;
   $('scan').disabled = busy || !connected || !$('directory').value.trim();
-  $('apply').disabled = busy || !plan || plan.warnings.length > 0 || !selected.size;
+  $('apply').disabled = busy || !plan || plan.warnings.length > 0 || !selected.size || duplicateSelection();
   $('cancel').disabled = !running;
   $('progressBox').hidden = !running;
 }
@@ -85,19 +86,36 @@ function visibleRows() {
   const filter = $('filter').value;
   return exportPlan.rows.filter(row => {
     const issue = row.status !== 'unmatched' && (!['ready','noChange'].includes(row.status) ||
-      row.definitionIssue || row.footprints.some(f => f.status === 'blocked'));
+      row.choices.some(c => c.definitionIssue || c.footprints.some(f => f.status === 'blocked')));
+    if (filter === 'matches' && !row.choices.length) return false;
     if (filter === 'issues' && !issue) return false;
     if (filter === 'selected' && !selected.has(row.component.id)) return false;
-    if (!['all','issues','selected'].includes(filter) && filter !== row.status) return false;
+    if (!['all','matches','issues','selected'].includes(filter) && filter !== row.status) return false;
     if (!query) return true;
     return searchKey([row.component.name, row.component.description, row.component.category?.path,
-      row.component.id, row.ausId, ...row.items, ...row.footprints.map(f => f.csv.footprint)].join(' ')).includes(query);
+      row.component.id, ...row.values, ...row.choices.flatMap(c => [c.evidence.item, c.ausId, c.evidence.sourceDescription,
+        ...c.footprints.map(f => f.csv.footprint)])].join(' ')).includes(query);
   });
 }
-function canSelect(row) { return !!plan && !plan.warnings.length && row.selectable; }
+function selectedChoice(row) {
+  const item = chosenItems.get(row.component.id) ?? row.suggestedItem;
+  return row.choices.find(c => c.evidence.item === item);
+}
+function canSelect(row) {
+  return !!plan && !plan.warnings.length && !['componentChanged','detailsUnavailable'].includes(row.status) &&
+    selectedChoice(row)?.status === 'ready';
+}
+function selectedChanges() {
+  return (plan?.rows ?? []).filter(row => selected.has(row.component.id)).map(row => ({row, choice:selectedChoice(row)}));
+}
+function duplicateSelection() {
+  const items = selectedChanges().map(({choice}) => choice.evidence.item);
+  return new Set(items).size < items.length;
+}
 function makeRow(row) {
   const tr = element('tr');
   const id = row.component.id;
+  const choice = selectedChoice(row), candidate = choice ?? row.choices[0];
   const checkbox = element('input');
   checkbox.type = 'checkbox';
   checkbox.checked = selected.has(id);
@@ -114,12 +132,40 @@ function makeRow(row) {
   const pick = element('td'); pick.append(checkbox);
   const component = element('td');
   component.append(element('strong', row.component.name), element('small', row.component.description || 'Description vide'));
+  if (row.values.length) component.append(element('small', 'Value · ' + row.values.join(' / '), 'global-value'));
   if (row.component.category?.path) component.append(element('small', row.component.category.path));
-  const item = element('td', row.items.join(' / ') || '—');
-  if (row.item) item.append(element('small', row.setAusId ? 'AUS_ID → ' + row.item : 'AUS_ID actuel  ' + (row.ausId || '—')));
+  const item = element('td');
+  if (row.choices.length > 1 || (candidate && !row.suggestedItem)) {
+    const select = element('select');
+    select.dataset.component = id;
+    select.setAttribute('aria-label', 'Item australien de ' + row.component.name);
+    select.append(new Option('Choisir un Item…', ''));
+    for (const option of row.choices) {
+      select.append(new Option(option.evidence.item + ' · ' + option.evidence.sourceDescription, option.evidence.item));
+    }
+    select.value = choice?.evidence.item ?? '';
+    select.disabled = busy;
+    select.addEventListener('change', () => {
+      chosenItems.set(id, select.value);
+      selected.delete(id);
+      renderRows();
+      controls();
+      $('rows').querySelectorAll('select').forEach(next => { if (next.dataset.component === id) next.focus(); });
+    });
+    item.append(select);
+    if (row.candidateCount > row.choices.length) item.append(element('small', row.choices.length + ' meilleures propositions sur ' + row.candidateCount));
+  }
+  if (candidate) {
+    const evidence = candidate.evidence;
+    item.append(element('strong', (choice ? '' : 'Proposition · ') + evidence.item),
+      element('small', evidence.sourceDescription), element('small', evidence.globalField + ' · ' + evidence.globalText),
+      element('small', evidence.reasons.join(' · '), 'match-reasons'));
+    if (choice?.setAusId) item.append(element('small', 'AUS_ID → ' + evidence.item));
+    else if (choice?.ausId) item.append(element('small', 'AUS_ID actuel · ' + choice.ausId));
+  } else item.textContent = '—';
   const footprints = element('td');
   const list = element('ul', undefined, 'footprint-list');
-  for (const f of row.footprints) {
+  for (const f of candidate?.footprints ?? []) {
     const li = element('li');
     if (f.file && plan) {
       const button = element('button', f.csv.footprint, 'quiet');
@@ -132,9 +178,10 @@ function makeRow(row) {
     if (f.status === 'ready' && f.destination) li.append(element('small', f.destination.path));
     list.append(li);
   }
-  footprints.append(row.footprints.length ? list : element('span', row.definitionIssue ? label(row.definitionIssue) : '—'));
+  footprints.append(list.childElementCount ? list : element('span', candidate?.definitionIssue ? label(candidate.definitionIssue) : '—'));
   const state = element('td');
-  state.append(element('span', label(row.status), 'status ' + (row.status === 'ready' ? 'imported' : row.status === 'unmatched' ? '' : 'blocked')));
+  const status = ['componentChanged','detailsUnavailable'].includes(row.status) ? row.status : choice?.status ?? row.status;
+  state.append(element('span', label(status), 'status ' + (status === 'ready' ? 'imported' : status === 'unmatched' ? '' : 'blocked')));
   if (row.component.detailError) state.append(element('small', label(row.component.detailError)));
   tr.append(pick, component, item, footprints, state);
   return tr;
@@ -143,7 +190,8 @@ function updateSelection(pageRows = visibleRows().slice(page * pageSize, (page +
   const eligible = pageRows.filter(canSelect);
   $('togglePage').disabled = busy || eligible.length === 0;
   $('togglePage').textContent = eligible.length && eligible.every(r => selected.has(r.component.id)) ? 'Désélectionner la page' : 'Sélectionner la page';
-  $('selection').textContent = number.format(selected.size) + (selected.size === 1 ? ' composant sélectionné' : ' composants sélectionnés');
+  $('selection').textContent = number.format(selected.size) + (selected.size === 1 ? ' composant sélectionné' : ' composants sélectionnés') +
+    (duplicateSelection() ? ' · ' + label('duplicateAustralianSelection') : '');
 }
 function renderRows() {
   if (!exportPlan) return;
@@ -168,15 +216,17 @@ function displayPlan(value) {
   plan = exportPlan = value;
   outcome = null;
   selected.clear();
+  chosenItems.clear();
   page = 0;
-  $('filter').value = 'all';
+  $('filter').value = 'matches';
   $('search').value = '';
   $('outcome').hidden = true;
   $('results').hidden = false;
-  $('sourceCounts').textContent = number.format(value.supplierRows) + ' lignes fournisseur · ' + number.format(value.definitionRows) + ' définitions australiennes';
-  const metrics = [['Composants Global', value.rows.length], ['Correspondances uniques', value.rows.filter(r => r.item).length],
-    ['Prêts à importer', value.rows.filter(r => r.selectable).length], ['Empreintes à ajouter', value.rows.reduce((sum,r) =>
-      sum + (r.selectable ? r.footprints.filter(f => f.status === 'ready').length : 0), 0)]];
+  $('sourceCounts').textContent = number.format(value.supplierRows) + ' lignes fournisseur · ' + number.format(value.definitionRows) +
+    ' définitions · Value renseignée sur ' + number.format(value.rows.filter(r => r.values.length).length) + ' composants Global';
+  const metrics = [['Composants Global', value.rows.length], ['Suggestions fortes', value.rows.filter(r => r.suggestedItem).length],
+    ['À vérifier', value.rows.filter(r => r.status === 'reviewRequired').length],
+    ['Sans correspondance', value.rows.filter(r => r.status === 'unmatched').length]];
   $('metrics').replaceChildren(...metrics.map(([title,count]) => {
     const cell = element('div'); cell.append(element('dt', title), element('dd', number.format(count))); return cell;
   }));
@@ -205,7 +255,7 @@ function showOutcome(data) {
       (result.error ? ' · ' + label(result.error) : '');
     li.append(element('strong', row?.component.name ?? result.componentId), element('span', ' · ' + text));
     for (const f of result.footprints) {
-      const name = row?.footprints.find(v => v.id === f.rowId)?.csv.footprint ?? f.footprintId ?? f.rowId;
+      const name = row?.choices.find(c => c.evidence.item === result.item)?.footprints.find(v => v.id === f.rowId)?.csv.footprint ?? f.footprintId ?? f.rowId;
       li.append(element('div', name + ' · ' + label(f.error ?? f.status)));
     }
     return li;
@@ -298,9 +348,9 @@ $('togglePage').addEventListener('click', () => {
   controls();
 });
 $('apply').addEventListener('click', () => {
-  const rows = plan.rows.filter(r => selected.has(r.component.id));
-  const parameters = rows.filter(r => r.setAusId).length;
-  const footprints = rows.reduce((count,row) => count + row.footprints.filter(f => f.status === 'ready').length, 0);
+  const rows = selectedChanges();
+  const parameters = rows.filter(({choice}) => choice.setAusId).length;
+  const footprints = rows.reduce((count,{choice}) => count + choice.footprints.filter(f => f.status === 'ready').length, 0);
   $('confirmText').textContent = new URL(plan.endpoint).hostname + ' · ' + rows.length + ' composant(s) sélectionné(s)';
   $('confirmChanges').textContent = parameters + ' champ(s) AUS_ID à renseigner · ' + footprints + ' association(s) d’empreinte à ajouter';
   $('confirm').showModal();
@@ -309,7 +359,8 @@ $('dismiss').addEventListener('click', () => $('confirm').close());
 $('confirmApply').addEventListener('click', () => {
   $('confirm').close();
   action(async () => {
-    await poll(await api('australian/apply', 'POST', {planId:plan.id, componentIds:[...selected]}));
+    const selections = selectedChanges().map(({row, choice}) => ({componentId:row.component.id, item:choice.evidence.item}));
+    await poll(await api('australian/apply', 'POST', {planId:plan.id, selections}));
     await refresh();
   });
 });

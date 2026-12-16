@@ -6,7 +6,7 @@ namespace FootprintLinker;
 
 public sealed record FootprintRef(string Id, string Name, string? FolderId = null, string? FolderPath = null);
 public sealed record ComponentDetails(string Id, string Name, string Revision, Parameter[] Parameters, Parameter[] ItemParameters, FootprintRef[] Footprints,
-    string FolderPath = "", string Description = "");
+    string FolderPath = "", string Description = "", IReadOnlyList<PartChoice>? PartChoices = null);
 
 public sealed partial class AltiumClient
 {
@@ -18,7 +18,9 @@ public sealed partial class AltiumClient
     public const string FullDetailsQuery = """
         query LinkerDetails($id: ID!) {
           desComponentById(id: $id) {
-            id name revisionId description folder { path } details {
+            id name revisionId description folder { path }
+            manufacturerParts { companyName partNumber }
+            details {
               parameters { name value } itemParameters { name value }
               footprints { id name folder { folderId path } }
             }
@@ -60,12 +62,17 @@ public sealed partial class AltiumClient
         var node = Required(data, "desComponentById"); var details = Required(node, "details");
         if (Text(node, "id") != id) throw new AppException("apiFormat");
         return new(id, Text(node, "name"), Text(node, "revisionId"), Parameters(details, "parameters").ToArray(),
-            Parameters(details, "itemParameters").ToArray(), Required(details, "footprints").EnumerateArray()
-                .Select(f => new FootprintRef(Text(f, "id"), Text(f, "name"),
-                    f.TryGetProperty("folder", out var folder) ? Text(folder, "folderId") : null,
-                    f.TryGetProperty("folder", out var folderPath) ? Text(folderPath, "path") : null)).ToArray(),
-            node.TryGetProperty("folder", out var componentFolder) ? Text(componentFolder, "path") : "", Text(node, "description"));
+            Parameters(details, "itemParameters").ToArray(), ReadFootprints(details),
+            node.TryGetProperty("folder", out var componentFolder) ? Text(componentFolder, "path") : "", Text(node, "description"), ReadParts(node));
     }
+    private static FootprintRef[] ReadFootprints(JsonElement details) => Required(details, "footprints").EnumerateArray()
+        .Select(f => new FootprintRef(Text(f, "id"), Text(f, "name"),
+            f.TryGetProperty("folder", out var folder) ? Text(folder, "folderId") : null,
+            f.TryGetProperty("folder", out var folderPath) ? Text(folderPath, "path") : null)).ToArray();
+
+    private static PartChoice[] ReadParts(JsonElement node) => Required(node, "manufacturerParts").EnumerateArray()
+        .Select(p => new PartChoice(Text(p, "companyName"), Text(p, "partNumber"))).ToArray();
+
     public async Task<string> Upload(WorkspaceConnection workspace, byte[] bytes, string filename, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(new Uri(workspace.Info.Endpoint), "/api/files/File/Upload"));

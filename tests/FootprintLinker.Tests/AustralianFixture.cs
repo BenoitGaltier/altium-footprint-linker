@@ -8,14 +8,15 @@ internal static class AustralianFixture
     internal static readonly XNamespace Main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     private static readonly XNamespace Rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
-    internal static void Write(string directory)
+    internal static void Write(string directory, bool ambiguous = false)
     {
         WriteSheet(Path.Combine(directory, AustralianWorkbooks.SupplierFile),
         [
             [Inline("Item"), Inline("Description")],
             [Inline("00042"), Inline("Switch IC")],
             [Inline("00042"), Inline(" SWITCH  IC ")],
-            [Inline("00043"), Inline("Other component")]
+            [Inline("00043"), Inline("Other component")],
+            .. (ambiguous ? new XElement[][] { [Inline("00999"), Inline("Switch IC")] } : [])
         ]);
         WriteSheet(Path.Combine(directory, AustralianWorkbooks.DefinitionsFile),
         [
