@@ -6,7 +6,7 @@ namespace FootprintLinker;
 
 public static class AppHost
 {
-    public const string Version = "1.5.0";
+    public const string Version = "1.6.0";
     public static WebApplication Build(string[] args, Action<IServiceCollection>? configure = null)
     {
         var port = 0;
@@ -70,6 +70,7 @@ public static class AppHost
         app.MapPost("/api/preview", async (PreviewRequest input, ImportSession session, FootprintPreview preview, CancellationToken ct) => await preview.Render(session.PreviewRow(input), ct));
         app.MapGet("/api/australian/options", (ImportSession session) => session.AustralianOptions());
         app.MapPost("/api/australian/scan", async (AustralianScanRequest input, ImportSession session, CancellationToken ct) => await session.ScanAustralian(input, ct));
+        app.MapPost("/api/australian/verify", async (AustralianApplyRequest input, ImportSession session, CancellationToken ct) => await session.VerifyAustralian(input, ct));
         app.MapPost("/api/australian/apply", async (AustralianApplyRequest input, ImportSession session, CancellationToken ct) => await session.ApplyAustralian(input, ct));
         app.MapPost("/api/australian/preview", async (PreviewRequest input, ImportSession session, FootprintPreview preview, CancellationToken ct) =>
             await preview.Render(session.AustralianPreview(input), ct));

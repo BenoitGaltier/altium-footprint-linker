@@ -327,8 +327,16 @@ await Test("Australian browser workflow previews and appends two footprints for 
         var footprint = rows[0].GetProperty("choices")[0].GetProperty("footprints")[0].GetProperty("id").GetString();
         var preview = await Post(client, "/api/australian/preview", new { planId = id, rowId = footprint });
         Check(preview.GetProperty("renderedModels").GetInt32() == 1 && preview.GetProperty("layers").GetArrayLength() > 2);
+        var selection = new { planId = id, selections = new[]{new {componentId="c1",item="00042"}} };
+        var verification = await Post(client, "/api/australian/verify", selection);
+        var verified = await Poll(client, verification.GetProperty("id").GetString()!);
+        var confirmation = verified.GetProperty("result");
+        Check(verified.GetProperty("kind").GetString() == "australianVerify" &&
+            verified.GetProperty("loaded").GetInt32() == 1 && verified.GetProperty("total").GetInt32() == 1);
+        Check(confirmation.GetProperty("parameters").GetInt32() == 1 && confirmation.GetProperty("associations").GetInt32() == 2 &&
+            confirmation.GetProperty("issues").GetArrayLength() == 0);
         Check(fake.ParameterWrites == 0 && fake.Uploads == 0 && fake.Creates == 0 && fake.Adds == 0);
-        var job = await Post(client, "/api/australian/apply", new { planId = id, selections = new[]{new {componentId="c1",item="00042"}} });
+        var job = await Post(client, "/api/australian/apply", selection);
         var done = await Poll(client, job.GetProperty("id").GetString()!);
         var applied = done.GetProperty("result").GetProperty("results")[0];
         Check(applied.GetProperty("status").GetString() == "completed", done.ToString());
@@ -376,8 +384,11 @@ await Test("Australian apply revalidates the Value used to select the Item", asy
         await Post(client, "/api/connect", new { name = "Global", endpoint = "fixture.altium.com", token = "fixture-token" });
         var plan = await ScanAustralia(client);
         fake.ChangedAustralianValue = true;
-        var job = await Post(client, "/api/australian/apply", new { planId = plan.GetProperty("id").GetString(),
-            selections = new[]{new {componentId="c1",item="00042"}} });
+        var selection = new { planId = plan.GetProperty("id").GetString(), selections = new[]{new {componentId="c1",item="00042"}} };
+        var verification = await Post(client, "/api/australian/verify", selection);
+        var verified = await Poll(client, verification.GetProperty("id").GetString()!);
+        Check(verified.GetProperty("result").GetProperty("issues")[0].GetProperty("error").GetString() == "componentChanged");
+        var job = await Post(client, "/api/australian/apply", selection);
         var result = await Poll(client, job.GetProperty("id").GetString()!);
         Check(result.GetProperty("result").GetProperty("results")[0].GetProperty("error").GetString() == "componentChanged");
         Check(fake.ParameterWrites == 0 && fake.Creates == 0 && fake.Adds == 0);
@@ -491,20 +502,56 @@ await Test("Australian release ignores a deleted prior asset and reuses the veri
     }
 });
 
-await Test("Australian release with unavailable remote previews never appends an unverified footprint", async () =>
+await Test("Australian release retries a saved revision without reimport and links verified ZIP data without thumbnails", async () =>
 {
-    var fake = new FakeAltium { AustralianScenario=true, OmitPublishedPreviews=true };
+    var fake = new FakeAltium { AustralianScenario=true, OmitPublishedPreviews=true, ZipReleaseData=true, ReleaseDataUnavailable=true };
     var (client, app, _) = await Host("australian-no-remote-preview", fake);
     await using (app)
     using (client)
     {
         await Post(client, "/api/connect", new {name="Global",endpoint="fixture.altium.com",token="fixture-token"});
         var plan = await ScanAustralia(client);
-        var results = await ApplyAustralianSelection(client, plan, new AustralianSelection("c1","00042"));
+        var selection = new AustralianSelection("c1", "00042");
+        var results = await ApplyAustralianSelection(client, plan, selection);
         Check(results[0].GetProperty("status").GetString()=="partial" &&
             results[0].GetProperty("footprints").EnumerateArray().All(f=>f.GetProperty("error").GetString()=="footprintReleaseUnverified"),results.ToString());
         Check(fake.Creates==2 && fake.Adds==0);
+        fake.ReleaseDataUnavailable = false;
+        plan = await ScanAustralia(client);
+        var resumed = await ApplyAustralianSelection(client, plan, selection);
+        Check(resumed[0].GetProperty("status").GetString()=="completed", resumed.ToString());
+        var before = results[0].GetProperty("footprints").EnumerateArray().Select(f => f.GetProperty("footprintId").GetString());
+        var after = resumed[0].GetProperty("footprints").EnumerateArray().Select(f => f.GetProperty("footprintId").GetString());
+        Check(before.SequenceEqual(after) && fake.Creates == 2 && fake.Uploads == 6 && fake.Adds == 2);
         await app.StopAsync();
+    }
+});
+
+await Test("Australian host reuses encrypted token after restart without returning it to the browser", async () =>
+{
+    const string directory = "australian-token-restart";
+    var (first, original, _) = await Host(directory);
+    await using (original)
+    using (first)
+    {
+        await Post(first, "/api/connect", new {name="Global",endpoint="fixture.altium.com",token="fixture-token"});
+        await original.StopAsync();
+    }
+    var (reopened, restarted, _) = await Host(directory);
+    await using (restarted)
+    using (reopened)
+    {
+        var session = await reopened.GetFromJsonAsync<JsonElement>("/api/session");
+        Check(session.GetProperty("hasSavedToken").GetBoolean() && !session.GetProperty("connected").GetBoolean());
+        Check(!session.GetRawText().Contains("fixture-token", StringComparison.Ordinal));
+        var endpoint = session.GetProperty("connection").GetProperty("endpoint").GetString();
+        using var mismatch = await reopened.PostAsJsonAsync("/api/connect", new {name="Global",endpoint="other.altium.com",token=""});
+        Check(mismatch.StatusCode == HttpStatusCode.BadRequest);
+        await Post(reopened, "/api/connect", new {name="Global",endpoint,token=""});
+        var connected = await reopened.GetFromJsonAsync<JsonElement>("/api/session");
+        Check(connected.GetProperty("connected").GetBoolean() && connected.GetProperty("hasSavedToken").GetBoolean());
+        Check(!connected.GetRawText().Contains("fixture-token", StringComparison.Ordinal));
+        await restarted.StopAsync();
     }
 });
 if (Environment.GetEnvironmentVariable("AUSTRALIAN_IMPORT_CHECK_DIR") is { Length: > 0 } realDirectory)

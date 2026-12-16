@@ -3,7 +3,7 @@
     <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
     <AssemblyName>FootprintLinker</AssemblyName><RootNamespace>FootprintLinker</RootNamespace>
-    <Version>1.5.0</Version><TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Version>1.6.0</Version><TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <PropertyGroup Condition="'$(AustralianApp)' == 'true'">
     <AssemblyName>AustralianComponentImport</AssemblyName>

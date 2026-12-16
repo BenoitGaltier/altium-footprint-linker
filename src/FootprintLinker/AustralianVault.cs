@@ -7,7 +7,7 @@ using System.Text.RegularExpressions;
 namespace FootprintLinker;
 
 public sealed record VaultFootprint(string Id, string Name, string Comment, string Description, string FolderId,
-    string RevisionId, string DataUrl, string ThumbnailUrl, string ImageUrl);
+    string RevisionId, string DataUrl);
 public sealed record FootprintRevisionScheme(string Id, string Name);
 public sealed record ReleaseFile(string Id, string Path);
 
@@ -16,7 +16,7 @@ public sealed partial class AltiumClient
     internal const string AustralianFootprintDescription = "Imported for Australian team only";
     private const string FootprintFields = """
         id name comment description revisionInternalId folder { folderId }
-        dataDownloadUrl imageThumbnailUrl imageFullSizeUrl
+        dataDownloadUrl
         """;
 
     public async Task<FootprintRevisionScheme> AustralianFootprintScheme(WorkspaceConnection workspace, CancellationToken ct)
@@ -37,7 +37,7 @@ public sealed partial class AltiumClient
 
     private static VaultFootprint ReadVaultFootprint(JsonElement value) => new(Text(value, "id"), Text(value, "name"),
         Text(value, "comment"), Text(value, "description"), value.TryGetProperty("folder", out var folder) ? Text(folder, "folderId") : "",
-        Text(value, "revisionInternalId"), Text(value, "dataDownloadUrl"), Text(value, "imageThumbnailUrl"), Text(value, "imageFullSizeUrl"));
+        Text(value, "revisionInternalId"), Text(value, "dataDownloadUrl"));
 
     public async Task<VaultFootprint?> GetVaultFootprint(WorkspaceConnection workspace, string id, CancellationToken ct)
     {
@@ -151,17 +151,6 @@ public sealed partial class AltiumClient
 
     private static bool IsCompoundFile(byte[] bytes) => bytes.AsSpan().StartsWith(
         new byte[] {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1});
-
-    public async Task<bool> HasVaultPreviews(WorkspaceConnection workspace, VaultFootprint model, CancellationToken ct)
-    {
-        async Task<bool> Check(string url)
-        {
-            if (url.Length == 0) return false;
-            var bytes = await DownloadVaultFile(workspace, url, 5_000_000, ct);
-            return bytes is not null && bytes.AsSpan().StartsWith(new byte[] {137, 80, 78, 71, 13, 10, 26, 10});
-        }
-        return await Check(model.ThumbnailUrl) && await Check(model.ImageUrl);
-    }
 
     private async Task<byte[]?> DownloadVaultFile(WorkspaceConnection workspace, string address, int maxBytes, CancellationToken ct)
     {

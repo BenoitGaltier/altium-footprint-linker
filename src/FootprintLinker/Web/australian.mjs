@@ -25,7 +25,7 @@ const labels = {
   planExpired:'Ce rapport a expiré. Relancez le scan.', invalidSelection:'La sélection contient des lignes indisponibles.',
   persistenceRequired:'Le journal local est requis pour l’import.', creationOutcomeUnknown:'Création de l’empreinte à vérifier',
   linkOutcomeUnknown:'Association à vérifier', parameterOutcomeUnknown:'Écriture AUS_ID à vérifier',
-  verificationFailed:'Résultat à vérifier dans Altium', duplicateAustralianSelection:'Un Item australien est sélectionné plusieurs fois.', footprintReleaseUnverified:'Fichier ou aperçus introuvables dans Altium. Empreinte non associée.',
+  verificationFailed:'Résultat à vérifier dans Altium', duplicateAustralianSelection:'Un Item australien est sélectionné plusieurs fois.', footprintReleaseUnverified:'Impossible de vérifier le PcbLib publié dans Altium. Empreinte non associée.',
   footprintNamingUnavailable:'Le schéma de révision des empreintes est indisponible dans Altium.',
   footprintDownloadUnavailable:'Impossible de récupérer le fichier publié dans Altium.',
   obsoleteFootprintLinkRemains:'Nouveau lien vérifié, ancien lien supprimé encore présent dans Altium.',
@@ -37,10 +37,11 @@ const labels = {
 };
 const label = code => labels[code] ?? code ?? 'Erreur inconnue';
 const phases = {starting:'Démarrage', indexing:'Lecture des classeurs et indexation des empreintes', listing:'Inventaire Global',
-  verifying:'Vérification de l’inventaire', details:'Lecture des champs Value', checkingPriorImports:'Vérification des anciennes empreintes', scoring:'Rapprochement des descriptions et valeurs', matching:'Rapprochement et vérification des composants', importing:'Mise à jour des composants', finished:'Terminé'};
+  verifying:'Vérification de l’inventaire', details:'Lecture des champs Value', checkingPriorImports:'Vérification des anciennes empreintes', scoring:'Rapprochement des descriptions et valeurs', matching:'Rapprochement et vérification des composants', verifyingSelection:'Vérification de la sélection', importing:'Mise à jour des composants', finished:'Terminé'};
 const pageSize = 25;
 const number = new Intl.NumberFormat('fr-FR');
 let connected = false, busy = false, running = null, plan = null, exportPlan = null, outcome = null, page = 0;
+let starting = false, verifiedSelection = null;
 const selected = new Set();
 const chosenItems = new Map();
 
@@ -71,16 +72,17 @@ function controls() {
   $('scan').disabled = busy || !connected || !$('directory').value.trim();
   $('apply').disabled = busy || !plan || plan.warnings.length > 0 || !selected.size || duplicateSelection();
   $('cancel').disabled = !running;
-  $('progressBox').hidden = !running;
+  $('progressBox').hidden = !running && !starting;
 }
 async function action(work) {
   if (busy) return;
   busy = true;
   controls();
   notice('');
+  renderRows();
   try { await work(); }
   catch (error) { notice(error.message, true); }
-  finally { busy = false; running = null; renderRows(); controls(); }
+  finally { busy = false; running = null; starting = false; renderRows(); controls(); }
 }
 
 function searchKey(text) { return text.normalize('NFC').toLocaleLowerCase('fr-FR'); }
@@ -271,8 +273,18 @@ function showOutcome(data) {
   renderRows();
 }
 
+function beginProgress(phase, bySelection = false) {
+  const box = $('progressBox');
+  if (bySelection) $('results').after(box); else $('results').before(box);
+  starting = true;
+  $('phase').textContent = phases[phase];
+  $('progress').removeAttribute('value');
+  controls();
+  if (bySelection) box.scrollIntoView({block:'nearest'});
+}
 async function poll(job) {
   running = job.id;
+  starting = false;
   controls();
   let current = job;
   while (current.status === 'running') {
@@ -283,10 +295,15 @@ async function poll(job) {
     current = await api('jobs/' + running);
   }
   running = null;
-  if (current.status === 'cancelled') { notice('Scan arrêté.'); return; }
+  if (current.status === 'cancelled') {
+    if (current.kind === 'australianVerify') selectionNotice('Vérification arrêtée.');
+    else notice('Traitement arrêté.');
+    return;
+  }
   if (current.status !== 'completed') throw Error(label(current.error) + (current.errorDetail ? ' (' + current.errorDetail + ')' : ''));
   if (current.kind === 'australianScan') displayPlan(current.result);
   if (current.kind === 'australianApply') showOutcome(current.result);
+  return current.result;
 }
 async function options() {
   const data = await api('australian/options');
@@ -301,6 +318,8 @@ async function refresh() {
   connected = state.connected;
   if (!$('endpoint').value && state.connection) $('endpoint').value = state.connection.endpoint;
   $('token').placeholder = state.hasSavedToken ? 'Token enregistré pour cette adresse' : 'Token du workspace Global';
+  $('tokenStatus').textContent = state.hasSavedToken ? 'Token enregistré et chiffré sur ce poste.' :
+    state.dataDirectory ? 'Le token sera enregistré sur ce poste lors de la connexion.' : 'Token conservé pour cette session.';
   $('connectionState').textContent = connected ? 'Connecté' : 'À connecter';
   $('connectionState').classList.toggle('connected', connected);
   const journal = state.journal.filter(j => j.endpoint === state.connection?.endpoint && ['settingAusId','creating','adding'].includes(j.stage));
@@ -330,6 +349,8 @@ $('directory').addEventListener('input', controls);
 $('source').addEventListener('submit', event => {
   event.preventDefault();
   action(async () => {
+    beginProgress('indexing');
+    selectionNotice('');
     const job = await api('australian/scan', 'POST', {directory:$('directory').value, fallbackFolderId:$('fallback').value || null});
     plan = exportPlan = outcome = null;
     selected.clear();
@@ -354,22 +375,41 @@ $('togglePage').addEventListener('click', () => {
   renderRows();
   controls();
 });
-$('apply').addEventListener('click', () => {
-  const rows = selectedChanges();
-  const parameters = rows.filter(({choice}) => choice.setAusId).length;
-  const revisions = rows.filter(({choice}) => choice.newRevision).length;
-  const footprints = rows.reduce((count,{choice}) => count + choice.footprints.filter(f => f.status === 'ready').length, 0);
-  $('confirmText').textContent = new URL(plan.endpoint).hostname + ' · ' + rows.length + ' composant(s) sélectionné(s)';
-  $('confirmChanges').textContent = parameters + ' champ(s) AUS_ID à renseigner · ' + footprints + ' association(s) d’empreinte à ajouter' +
-    (revisions ? ' · ' + revisions + ' nouvelle(s) révision(s) de composant' : '');
+function selectionNotice(text) {
+  const message = $('selectionNotice');
+  message.textContent = text;
+  message.hidden = !text;
+  if (text) message.scrollIntoView({block:'nearest'});
+}
+$('apply').addEventListener('click', () => action(async () => {
+  selectionNotice('');
+  beginProgress('verifyingSelection', true);
+  const request = {planId:plan.id, selections:selectedChanges().map(({row, choice}) =>
+    ({componentId:row.component.id, item:choice.evidence.item}))};
+  let result;
+  try { result = await poll(await api('australian/verify', 'POST', request)); }
+  catch (error) { selectionNotice(error.message); return; }
+  if (!result) return;
+  if (result.issues.length) {
+    selectionNotice('La sélection contient des modifications à vérifier.\n' +
+      result.issues.map(issue => issue.component + ' · ' + label(issue.error)).join('\n'));
+    return;
+  }
+  verifiedSelection = request;
+  $('confirmText').textContent = new URL(plan.endpoint).hostname + ' · ' + result.count + ' composant(s) vérifié(s)';
+  $('confirmChanges').textContent = result.parameters + ' champ(s) AUS_ID à renseigner · ' + result.associations + ' association(s) d’empreinte à ajouter' +
+    (result.revisions ? ' · ' + result.revisions + ' nouvelle(s) révision(s) de composant' : '');
   $('confirm').showModal();
-});
+}));
 $('dismiss').addEventListener('click', () => $('confirm').close());
+$('confirm').addEventListener('close', () => { verifiedSelection = null; });
 $('confirmApply').addEventListener('click', () => {
+  const request = verifiedSelection;
   $('confirm').close();
+  if (!request) return;
   action(async () => {
-    const selections = selectedChanges().map(({row, choice}) => ({componentId:row.component.id, item:choice.evidence.item}));
-    await poll(await api('australian/apply', 'POST', {planId:plan.id, selections}));
+    beginProgress('importing', true);
+    await poll(await api('australian/apply', 'POST', request));
     await refresh();
   });
 });
@@ -400,6 +440,11 @@ $('quit').addEventListener('click', async () => {
 action(async () => {
   const state = await refresh();
   await options();
+  if (!state.connected && state.hasSavedToken) {
+    $('connectionState').textContent = 'Reconnexion…';
+    try { await api('connect', 'POST', {name:'Global', endpoint:state.connection.endpoint, token:''}); }
+    finally { await refresh(); await options(); }
+  }
   if (state.job?.kind.startsWith('australian')) {
     if (state.job.status === 'running' || (state.job.status === 'completed' && connected)) await poll(state.job);
   }

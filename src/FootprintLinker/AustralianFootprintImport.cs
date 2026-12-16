@@ -74,8 +74,7 @@ public sealed partial class ImportSession
             if (attempt > 0) await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
             var model = await altium.GetVaultFootprint(connection, id, ct);
             if (model is null || await altium.IsDeletedFootprintRevision(connection, model.RevisionId, ct)) continue;
-            if (!await altium.MatchesReleasedModel(connection, model, bytes, ct)) continue;
-            if (await altium.HasVaultPreviews(connection, model, ct)) return model;
+            if (await altium.MatchesReleasedModel(connection, model, bytes, ct)) return model;
         }
         throw new AppException("footprintReleaseUnverified");
     }
@@ -102,14 +101,14 @@ public sealed partial class ImportSession
             }
         }
 
-        // Exact comment narrows the search. Byte identity and actual preview files establish reuse.
+        // Altium may omit image URLs for a valid release. Verify the downloadable PCB library.
         foreach (var candidate in await altium.FindVaultFootprintsByComment(connection, row.InternalName!, ct))
         {
             if (candidate.Id.Length == 0 || !candidate.Comment.Equals(row.InternalName, StringComparison.OrdinalIgnoreCase) ||
-                deletedAustralianFootprints.Contains(candidate.Id) || candidate.ThumbnailUrl.Length == 0 || candidate.ImageUrl.Length == 0)
+                deletedAustralianFootprints.Contains(candidate.Id))
                 continue;
             if (await altium.IsDeletedFootprintRevision(connection, candidate.RevisionId, ct)) continue;
-            if (!await altium.MatchesReleasedModel(connection, candidate, bytes, ct) || !await altium.HasVaultPreviews(connection, candidate, ct))
+            if (!await altium.MatchesReleasedModel(connection, candidate, bytes, ct))
                 continue;
             Record(key, "verified", candidate.Id, row.InternalName!, candidate.FolderId);
             return (candidate, true);
@@ -144,14 +143,9 @@ public sealed partial class ImportSession
         var destination = ResolveDestination(before, row, folders, australian: true);
         if (destination.Folder is null || destination.Folder.Id != row.Destination!.Id) throw new AppException("destinationChanged");
         var file = row.File!;
-        async Task CheckInput()
-        {
-            if (Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(file.Path, ct))) != file.Sha256)
-                throw new AppException("fileChanged");
-        }
-        await CheckInput();
+        await CheckAustralianFile(file, ct);
         var bytes = PcbLibrary.Extract(file.Path, row.InternalName!);
-        await CheckInput();
+        await CheckAustralianFile(file, ct);
 
         var obsolete = AustralianAssetRecords(connection, row).Select(e => e.FootprintId).OfType<string>()
             .Concat(before.Footprints.Where(f => f.Comment.Equals(row.InternalName, StringComparison.OrdinalIgnoreCase)).Select(f => f.Id))
@@ -212,5 +206,19 @@ public sealed partial class ImportSession
             values.Where(f => f.Id != linked && !obsolete.Contains(f.Id)).Select(f => f.Id);
         return Existing(before).SequenceEqual(Existing(after), StringComparer.Ordinal) &&
             (before.Any(f => f.Id == linked) || after.LastOrDefault(f => !obsolete.Contains(f.Id))?.Id == linked);
+    }
+
+    private static async Task CheckAustralianFile(LibraryFile file, CancellationToken ct)
+    {
+        try
+        {
+            await using var input = File.OpenRead(file.Path);
+            if (Convert.ToHexString(await SHA256.HashDataAsync(input, ct)) != file.Sha256)
+                throw new AppException("fileChanged");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new AppException("fileChanged");
+        }
     }
 }

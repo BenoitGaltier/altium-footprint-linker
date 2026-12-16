@@ -37,7 +37,7 @@ public sealed partial class ImportSession
     }
     public object Current()
     {
-        lock (sync) return new { Connection = state.Connection?.Info, HasSavedToken = state.Connection is not null,
+        lock (sync) return new { Connection = state.Connection?.Info, HasSavedToken = store is not null && state.Connection is not null,
             state.Directory, state.MatchField, Connected = connected, Job = job?.Snapshot(), StorageError = storageError,
             DataDirectory = store?.DirectoryPath, Journal = state.Journal.Values.ToArray() };
     }

@@ -121,16 +121,16 @@ public sealed partial class ImportSession
             var footprints = choice.Footprints.Select(f =>
             {
                 var current = destination;
-                var verified = f.File is null ? null : AustralianAssetRecords(connection, f).FirstOrDefault(e =>
-                    e.Stage == "verified" && e.FootprintId is not null && !deletedAustralianFootprints.Contains(e.FootprintId));
-                if (current.Folder is null && verified is not null)
-                    current = (folders.SingleOrDefault(folder => folder.Id == verified.FolderId), "existingAsset");
+                var previous = f.File is null ? null : AustralianAssetRecords(connection, f).FirstOrDefault(e =>
+                    e.Stage is "created" or "verified" && e.FootprintId is not null && !deletedAustralianFootprints.Contains(e.FootprintId));
+                if (current.Folder is null && previous is not null)
+                    current = (folders.SingleOrDefault(folder => folder.Id == previous.FolderId), "existingAsset");
                 var knownDeleted = detail.Footprints.Any(fp => deletedAustralianFootprints.Contains(fp.Id) &&
                     fp.Comment.Equals(f.InternalName, StringComparison.OrdinalIgnoreCase));
                 var resolved = f with { ReplaceDeletedLink = knownDeleted, ExistingFootprints = detail.Footprints.Where(fp => !deletedAustralianFootprints.Contains(fp.Id))
                     .Select(fp => fp.Name).ToArray(), Destination = current.Folder, DestinationSource = current.Source };
                 if (f.Status != "ready") return resolved;
-                if (verified?.FootprintId is { } known && detail.Footprints.Any(fp => fp.Id == known) &&
+                if (previous is { Stage: "verified", FootprintId: { } known } && detail.Footprints.Any(fp => fp.Id == known) &&
                     !knownDeleted)
                     return resolved with { Status = "alreadyLinked" };
                 return current.Folder is null ? resolved with { Status = "blocked", Reason = current.Source } : resolved;
@@ -170,33 +170,118 @@ public sealed partial class ImportSession
         }
     }
 
+    private (WorkspaceConnection Connection, AustralianTarget[] Selected) AustralianTargets(AustralianApplyRequest request)
+    {
+        if (store is null) throw new AppException("persistenceRequired");
+        var connection = state.Connection;
+        if (!connected || connection is null) throw new AppException("connectFirst");
+        var source = australianPlan;
+        if (source is null || source.Id != request.PlanId || source.Endpoint != connection.Info.Endpoint)
+            throw new AppException("planExpired", status: 409);
+        if (source.Warnings.Length > 0) throw new AppException("partialPlan", status: 409);
+        if (request.Selections is null || request.Selections.Length == 0 ||
+            request.Selections.Select(s => s.ComponentId).Distinct(StringComparer.Ordinal).Count() != request.Selections.Length)
+            throw new AppException("invalidSelection");
+        if (request.Selections.Select(s => s.Item).Distinct(StringComparer.Ordinal).Count() != request.Selections.Length)
+            throw new AppException("duplicateAustralianSelection");
+        var byComponent = source.Rows.ToDictionary(r => r.Component.Id, StringComparer.Ordinal);
+        var selected = request.Selections.Select(selection =>
+        {
+            var row = byComponent.GetValueOrDefault(selection.ComponentId) ?? throw new AppException("invalidSelection");
+            if (row.Status is "detailsUnavailable" or "componentChanged") throw new AppException("invalidSelection");
+            var choice = row.Choices.SingleOrDefault(c => c.Evidence.Item == selection.Item && c.Status == "ready")
+                ?? throw new AppException("invalidSelection");
+            return new AustralianTarget(row, choice);
+        }).ToArray();
+        return (connection, selected);
+    }
+
+    public async Task<object> VerifyAustralian(AustralianApplyRequest request, CancellationToken ct)
+    {
+        await gate.WaitAsync(ct);
+        try
+        {
+            Idle();
+            var (connection, selected) = AustralianTargets(request);
+            lock (sync)
+            {
+                job?.Cancellation.Dispose();
+                job = new("australianVerify");
+            }
+            _ = RunAustralianVerification(job, connection, selected);
+            return job.Snapshot();
+        }
+        finally { gate.Release(); }
+    }
+
+    private async Task RunAustralianVerification(ImportJob current, WorkspaceConnection connection, AustralianTarget[] selected)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(current.Cancellation.Token, lifetime.ApplicationStopping);
+        var ct = linked.Token;
+        try
+        {
+            current.Progress("verifyingSelection", 0, selected.Length);
+            var destinations = await altium.Folders(connection, ct);
+            var issues = new List<AustralianVerificationIssue>();
+            var checkedFiles = new HashSet<(string Path, string Hash)>();
+            var processed = 0;
+            var parameters = 0;
+            var revisions = 0;
+            var associations = 0;
+            foreach (var target in selected)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    var detail = await altium.Details(connection, target.Row.Component.Id, ct);
+                    var action = ValidateAustralianComponent(target.Row, target.Choice, detail);
+                    var footprints = target.Choice.Footprints.Where(f => f.Status == "ready").ToArray();
+                    foreach (var footprint in footprints)
+                    {
+                        if (ResolveDestination(detail, footprint, destinations, australian: true).Folder?.Id != footprint.Destination!.Id)
+                            throw new AppException("destinationChanged");
+                        var file = footprint.File!;
+                        if (checkedFiles.Contains((file.Path, file.Sha256))) continue;
+                        await CheckAustralianFile(file, ct);
+                        checkedFiles.Add((file.Path, file.Sha256));
+                    }
+                    if (action is "set" or "setRevision") parameters++;
+                    if (action == "setRevision") revisions++;
+                    associations += footprints.Length;
+                }
+                catch (AppException ex) when (ex.Code != "apiAuth")
+                {
+                    issues.Add(new(target.Row.Component.Name, ex.Code));
+                }
+                current.Progress("verifyingSelection", ++processed, selected.Length);
+            }
+            ct.ThrowIfCancellationRequested();
+            current.Complete(new { Count = selected.Length, Parameters = parameters, Revisions = revisions, Associations = associations, Issues = issues });
+        }
+        catch (OperationCanceledException) { current.Fail("cancelled"); }
+        catch (AppException ex) { current.Fail(ex.Code, ex.Detail); }
+        catch (Exception) { current.Fail("verificationFailed"); }
+    }
+
+    private sealed record AustralianVerificationIssue(string Component, string Error);
+
+    private static string ValidateAustralianComponent(AustralianRow row, AustralianChoice choice, ComponentDetails detail)
+    {
+        if (!SameAustralianComponent(row, detail)) throw new AppException("componentChanged");
+        var action = AustralianPlanner.ParameterState(detail, choice.Evidence.Item).Action;
+        if (action == "present") return action;
+        if (action is not ("set" or "setRevision")) throw new AppException(action);
+        if (!choice.SetAusId || choice.NewRevision != (action == "setRevision")) throw new AppException("componentChanged");
+        return action;
+    }
+
     public async Task<object> ApplyAustralian(AustralianApplyRequest request, CancellationToken ct)
     {
         await gate.WaitAsync(ct);
         try
         {
             Idle();
-            if (store is null) throw new AppException("persistenceRequired");
-            var connection = state.Connection;
-            if (!connected || connection is null) throw new AppException("connectFirst");
-            var source = australianPlan;
-            if (source is null || source.Id != request.PlanId || source.Endpoint != connection.Info.Endpoint)
-                throw new AppException("planExpired", status: 409);
-            if (source.Warnings.Length > 0) throw new AppException("partialPlan", status: 409);
-            if (request.Selections is null || request.Selections.Length == 0 ||
-                request.Selections.Select(s => s.ComponentId).Distinct(StringComparer.Ordinal).Count() != request.Selections.Length)
-                throw new AppException("invalidSelection");
-            if (request.Selections.Select(s => s.Item).Distinct(StringComparer.Ordinal).Count() != request.Selections.Length)
-                throw new AppException("duplicateAustralianSelection");
-            var byComponent = source.Rows.ToDictionary(r => r.Component.Id, StringComparer.Ordinal);
-            var selected = request.Selections.Select(selection =>
-            {
-                var row = byComponent.GetValueOrDefault(selection.ComponentId) ?? throw new AppException("invalidSelection");
-                if (row.Status is "detailsUnavailable" or "componentChanged") throw new AppException("invalidSelection");
-                var choice = row.Choices.SingleOrDefault(c => c.Evidence.Item == selection.Item && c.Status == "ready")
-                    ?? throw new AppException("invalidSelection");
-                return new AustralianTarget(row, choice);
-            }).ToArray();
+            var (connection, selected) = AustralianTargets(request);
             folders = await altium.Folders(connection, ct);
             Persist();
             lock (sync)
@@ -233,16 +318,13 @@ public sealed partial class ImportSession
         try
         {
             var before = await altium.Details(connection, id, ct);
-            if (!SameAustralianComponent(row, before)) throw new AppException("componentChanged");
-            var status = AustralianPlanner.ParameterState(before, item);
-            if (status.Action is "set" or "setRevision")
+            var action = ValidateAustralianComponent(row, choice, before);
+            if (action is "set" or "setRevision")
             {
-                if (!choice.SetAusId || choice.NewRevision != (status.Action == "setRevision")) throw new AppException("componentChanged");
                 before = await WriteAustralianId(connection, before, item, choice.NewRevision, ct);
                 parameter = choice.NewRevision ? "revisionUpdated" : "updated";
             }
-            else if (status.Action == "present") parameter = "present";
-            else throw new AppException(status.Action);
+            else parameter = "present";
 
             // The revision-level mutation can return a different component node ID.
             var target = before;

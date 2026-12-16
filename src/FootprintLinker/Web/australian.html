@@ -25,7 +25,8 @@
       <label for="endpoint">Adresse Altium 365</label>
       <input id="endpoint" placeholder="workspace.365.altium.com" required autocapitalize="off" spellcheck="false">
       <label for="token">Token API</label>
-      <input id="token" type="password" autocomplete="off" placeholder="Token du workspace Global">
+      <input id="token" type="password" autocomplete="off" placeholder="Token du workspace Global" aria-describedby="tokenStatus">
+      <p class="hint" id="tokenStatus" aria-live="polite"></p>
       <button id="connect" class="secondary">Connecter</button>
     </form>
     <form class="card" id="source">
@@ -67,6 +68,7 @@
       <div class="pagination"><button id="previous" type="button" class="quiet">Précédent</button><span id="paging"></span><button id="next" type="button" class="quiet">Suivant</button></div>
       <div class="selection"><span id="selection" aria-live="polite"></span><button id="apply" type="button" class="primary" disabled>Vérifier la sélection</button></div>
     </div>
+    <p id="selectionNotice" class="notice warning" role="status" hidden></p>
   </section>
   <section id="outcome" class="card" hidden>
     <h2>Résultat de l’import</h2><p id="outcomeSummary" aria-live="polite"></p><ul id="outcomeRows"></ul>

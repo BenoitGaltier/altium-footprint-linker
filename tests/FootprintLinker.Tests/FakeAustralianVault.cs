@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using System.IO.Compression;
 
 namespace FootprintLinker.Tests;
 
@@ -13,6 +14,7 @@ internal sealed partial class FakeAltium
     private readonly Dictionary<string, Parameter[]> itemParameters = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> activeNodes = new(StringComparer.Ordinal);
     public bool BlankItemAusId, BlankRevisionAusId, OmitPublishedPreviews;
+    public bool ReleaseDataUnavailable, ZipReleaseData;
     public int RevisionWrites, RemovedLinks;
     public List<string> PublishedNames { get; } = [];
 
@@ -114,12 +116,22 @@ internal sealed partial class FakeAltium
     {
         var tokens = path.Split('/');
         var model = models[tokens[2]];
+        if (tokens[3] == "model" && ReleaseDataUnavailable)
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
         var bytes = tokens[3] switch
         {
             "model" => model.Files.Single(f => f.Key.StartsWith("Released/", StringComparison.Ordinal)).Value,
             "small" => model.Files["Preview/2D-S.png"],
             _ => model.Files["Preview/2D-F.png"]
         };
+        if (tokens[3] == "model" && ZipReleaseData)
+        {
+            using var output = new MemoryStream();
+            using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
+            using (var entry = zip.CreateEntry(model.Comment + ".PcbLib").Open())
+                entry.Write(bytes);
+            bytes = output.ToArray();
+        }
         return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
     }
 
